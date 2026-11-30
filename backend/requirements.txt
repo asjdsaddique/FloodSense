@@ -1,0 +1,14 @@
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+pandas
+numpy
+scikit-learn==1.6.1   # must match the version that saved risk_model.pkl
+pillow
+# agents (F2). The app falls back to a sequential pipeline if langgraph is missing.
+langgraph
+# optional: Firebase Cloud Messaging push (only used when FIREBASE_* variables are set)
+google-auth
+requests
+# NOTE: PyTorch is NOT here on purpose (it needs far more memory than free hosting gives).
+# For the "Image check" page install it separately:  pip install -r requirements-image.txt

@@ -1,0 +1,19 @@
+{
+  "test_accuracy": 1.0,
+  "flood_precision": 1.0,
+  "flood_recall": 1.0,
+  "flood_f1": 1.0,
+  "best_val_accuracy": 0.9977777777777778,
+  "arch": "resnet18",
+  "epochs_head": 5,
+  "epochs_fine": 4,
+  "train_images": 2100,
+  "val_images": 450,
+  "test_images": 450,
+  "versions": {
+    "torch": "2.11.0+cu130",
+    "torchvision": "0.26.0+cu130",
+    "python": "3.13.16"
+  },
+  "note": "Load flood_image_model.pkl with the same torch version."
+}

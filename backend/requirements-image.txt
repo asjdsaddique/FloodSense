@@ -1,0 +1,4 @@
+# Only for the Image check page (flood / no flood / uncertain). Needs roughly 1.5 to 2 GB of RAM for CLIP.
+torch
+torchvision
+open_clip_torch

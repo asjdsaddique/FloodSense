@@ -1,0 +1,56 @@
+{
+  "best_model": "Ridge",
+  "test_r2": 0.999999999222519,
+  "test_mae": 1.1039758715520376e-06,
+  "test_rmse": 1.391539837196607e-06,
+  "high_risk_threshold": 0.55,
+  "high_risk_precision": 1.0,
+  "high_risk_recall": 1.0,
+  "high_risk_f1": 1.0,
+  "target_formula": "FloodProbability = sum(20 factor scores) / 200",
+  "optuna_best_xgboost": {
+    "n_estimators": 1435,
+    "learning_rate": 0.09773292585705434,
+    "max_depth": 2,
+    "subsample": 0.5350933312152787,
+    "colsample_bytree": 0.7285131849759817,
+    "min_child_weight": 4,
+    "reg_lambda": 0.002747109949832083
+  },
+  "optuna_best_random_forest": {
+    "n_estimators": 401,
+    "max_depth": 23,
+    "min_samples_leaf": 1,
+    "max_features": 0.978936896513396
+  },
+  "input_columns": [
+    "MonsoonIntensity",
+    "TopographyDrainage",
+    "RiverManagement",
+    "Deforestation",
+    "Urbanization",
+    "ClimateChange",
+    "DamsQuality",
+    "Siltation",
+    "AgriculturalPractices",
+    "Encroachments",
+    "IneffectiveDisasterPreparedness",
+    "DrainageSystems",
+    "CoastalVulnerability",
+    "Landslides",
+    "Watersheds",
+    "DeterioratingInfrastructure",
+    "PopulationScore",
+    "WetlandLoss",
+    "InadequatePlanning",
+    "PoliticalFactors",
+    "MonsoonLevel"
+  ],
+  "versions": {
+    "python": "3.13.18",
+    "scikit_learn": "1.6.1",
+    "xgboost": "3.4.1",
+    "pandas": "2.2.3"
+  },
+  "note": "Load risk_model.pkl with the same scikit-learn version shown above."
+}

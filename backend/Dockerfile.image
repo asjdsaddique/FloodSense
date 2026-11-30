@@ -1,0 +1,11 @@
+# With PyTorch (CPU) for the Image check page. Needs about 2 GB RAM: NOT for free hosting.
+# Build:  docker build -f backend/Dockerfile.image -t floodsense-api-image backend
+FROM python:3.11-slim
+WORKDIR /app
+RUN pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu
+COPY requirements.txt requirements-image.txt ./
+RUN pip install --no-cache-dir -r requirements.txt open_clip_torch
+COPY . .
+ENV PORT=8000
+EXPOSE 8000
+CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT}"]
