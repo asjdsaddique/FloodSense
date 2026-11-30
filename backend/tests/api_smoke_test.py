@@ -1,5 +1,5 @@
 """API smoke tests for the operations service (roles, approval gate, planner, shelters, Home-Watch, reports).
-Run a FRESH backend first:  OPS_DB_PATH=/tmp/ops_test.db uvicorn main:app --port 8000
+Run a FRESH backend first:  OPS_DB_PATH=/tmp/ops_test.db uvicorn app.main:app --port 8000
 Then:  OPS_DB_PATH=/tmp/ops_test.db python tests/api_smoke_test.py   (exit code 1 if any check fails)
 """
 import json, urllib.request, urllib.error, io, uuid

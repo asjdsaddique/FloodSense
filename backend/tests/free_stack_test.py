@@ -41,7 +41,9 @@ srv = http.server.ThreadingHTTPServer(("127.0.0.1", 8026), S); threading.Thread(
 
 # ================= 1) e-mail =================
 from fastapi.testclient import TestClient
-import main, ops, ops_db as db
+from app import main
+from app.routers import warnings as ops
+from app.db import database as db
 c = TestClient(main.app)
 F = {"X-User-Id": "u-farhan"}
 ok("mailer picks smtp", ops._mailer() == "smtp")
@@ -72,7 +74,7 @@ ok("SMTP failure does not break approval", r.status_code == 200)
 ok("failed e-mail recorded as failed", db.one("select count(*) n from deliveries where channel='email' and status='failed'")["n"] >= 1)
 
 # ================= 2) backup / restore =================
-import ops_backup
+from app.db import backup as ops_backup
 ok("backup disabled without Supabase vars", ops_backup.enabled() is False)
 os.environ.update(SUPABASE_URL="http://127.0.0.1:8026", SUPABASE_SERVICE_ROLE_KEY="SERVICEKEY")
 ok("backup enabled with vars", ops_backup.enabled())

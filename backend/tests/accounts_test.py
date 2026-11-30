@@ -4,7 +4,8 @@ os.environ["OPS_DB_PATH"] = tempfile.mkdtemp() + "/t.db"
 os.environ["OPS_BACKUP"] = "0"
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from fastapi.testclient import TestClient
-import main
+from app import main
+from app.domain.cities import CITIES
 
 c = TestClient(main.app)
 fails = 0
@@ -46,7 +47,7 @@ t = [x for x in res if x["name"] == "Taunsa"][0]
 r = c.post("/api/my/cities", headers=H(tok), json={"name": t["name"], "province": t["province"], "lat": t["lat"], "lon": t["lon"]})
 ok("save place ok + becomes home city", r.status_code == 200 and r.json()["user"]["city_id"] == r.json()["city"]["id"])
 cid = r.json()["city"]["id"]
-ok("estimated factors come from nearest preset", r.json()["city"]["estimated_from"] in {x["name"] for x in main.CITIES})
+ok("estimated factors come from nearest preset", r.json()["city"]["estimated_from"] in {x["name"] for x in CITIES})
 ok("owner sees 15 cities", len(c.get("/api/cities", headers=H(tok)).json()) == 15)
 ok("guest still sees 14 (private)", len(c.get("/api/cities").json()) == 14)
 ok("saving same place twice does not duplicate", c.post("/api/my/cities", headers=H(tok), json={"name": "Taunsa", "lat": t["lat"], "lon": t["lon"]}).json()["city"]["id"] == cid)
@@ -93,8 +94,8 @@ ok("change password ok", c.post("/api/auth/password", headers=H(tok), json={"cur
 ok("new password works", c.post("/api/auth/login", json={"email": "test@mail.com", "password": "another-pass1"}).status_code == 200)
 
 # history is private
-ok("guest cannot save prediction", c.post("/api/predict", json={"factors": main.CITIES[0]["f"], "save": True}).status_code == 401)
-ok("user saves prediction", c.post("/api/predict", headers=H(tok), json={"factors": main.CITIES[0]["f"], "save": True, "city_name": "T"}).status_code == 200)
+ok("guest cannot save prediction", c.post("/api/predict", json={"factors": CITIES[0]["f"], "save": True}).status_code == 401)
+ok("user saves prediction", c.post("/api/predict", headers=H(tok), json={"factors": CITIES[0]["f"], "save": True, "city_name": "T"}).status_code == 200)
 ok("owner sees 1 item", len(c.get("/api/history", headers=H(tok)).json()) == 1)
 ok("guest sees none", c.get("/api/history").json() == [])
 ok("admin does not see others' items", len(c.get("/api/history", headers=A).json()) == 0)

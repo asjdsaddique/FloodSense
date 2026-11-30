@@ -10,5 +10,5 @@ flood_image_model.pkl   YOUR CNN. Drop your own file here (any of: whole model s
                         Open http://localhost:8000/api/image-model to see how your file was understood.
 flood_model.pkl         OPTIONAL CLIP model. If this file exists it is used instead of your CNN.
 
-If your notebook defined its own network class, copy that class into backend/custom_model.py (see custom_model.example.py).
+If your notebook defined its own network class, copy that class into backend/custom_model.py (see examples/custom_model.example.py).
 Restart the backend after copying a new file.

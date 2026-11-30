@@ -5,7 +5,9 @@ os.environ["FIREBASE_PROJECT_ID"] = "demo-project"
 os.environ["FIREBASE_SERVICE_ACCOUNT_JSON"] = "{}"
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from fastapi.testclient import TestClient
-import main, ops, ops_db as db
+from app import main
+from app.routers import warnings as ops
+from app.db import database as db
 c = TestClient(main.app)
 F, O, I, V = {"X-User-Id": "u-farhan"}, None, {"X-User-Id": "u-imran"}, {"X-User-Id": "u-bilal"}
 bad = []
