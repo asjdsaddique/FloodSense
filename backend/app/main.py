@@ -23,7 +23,7 @@ from app.core.hooks import hooks
 from app.db import backup as ops_backup
 from app.db import database as ops_db
 from app.middleware import register_middleware
-from app.routers import (accounts, admin, forecast, history, image, iot, live, metrics, predict, push, records, reports,
+from app.routers import (accounts, admin, broadcast, forecast, history, image, iot, live, metrics, predict, push, records, reports,
                          session, shelters, system, twin, warnings as warning_routes)
 from app.services.image_model import classify_pil, image_summary
 from app.services.live_weather import live_logged
@@ -42,7 +42,7 @@ hooks.update(rank_all=rank_all, predict=lambda vals, ml: run_model(vals, ml), li
 
 # Same order as before: model endpoints first, then operations, accounts and sensors.
 for r in (system, predict, history, live, records, image, forecast,
-          session, push, warning_routes, twin, shelters, reports, metrics, admin, accounts, iot):
+          session, push, warning_routes, twin, shelters, reports, metrics, admin, accounts, iot, broadcast):
     app.include_router(r.router)
 
 # ---- start-up

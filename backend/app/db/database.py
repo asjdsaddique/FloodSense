@@ -93,6 +93,14 @@ create table if not exists iot_devices(
   id text primary key, name text not null, kind text not null, unit text not null default '', city_id text, shelter_id text, lat real not null, lon real not null,
   key_hash text not null, warn real, danger real, active integer not null default 1, last_seen text, last_value real, status text not null default 'no data',
   created_by text, created_at text not null);
+create table if not exists devices(
+  id text primary key, city_id text, push_id text, installed integer not null default 0, push_on integer not null default 0,
+  user_id text, lang text not null default 'en', ua text, created_at text not null, last_seen text not null);
+create index if not exists devices_city on devices(city_id);
+create table if not exists broadcasts(
+  id text primary key, city_id text, city_name text, severity text not null, title text not null, body text not null,
+  sound text not null default 'siren', by_user text, push_sent integer not null default 0, email_sent integer not null default 0,
+  inapp integer not null default 0, detail text, created_at text not null, expires_at text);
 create table if not exists iot_readings(id integer primary key autoincrement, device_id text not null, value real not null, ts text not null);
 create index if not exists iot_readings_dev_ts on iot_readings(device_id, ts);
 create table if not exists custom_cities(

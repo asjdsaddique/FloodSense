@@ -140,6 +140,15 @@ def google_login(body: GoogleIn, request: Request):
         u = db.one("select * from users where id=?", (uid,))
     elif not u["active"]:
         raise HTTPException(403, "This account has been disabled. Contact an administrator.")
+    else:
+        pic = meta.get("avatar_url") or meta.get("picture")
+        cur = u.get("avatar") or ""
+        if pic and (not cur or cur.startswith("#") or cur.startswith("https://")) and cur != pic[:300]:
+            try:
+                db.run("update users set avatar=? where id=?", (pic[:300], u["id"]))
+                u = db.one("select * from users where id=?", (u["id"],))
+            except Exception:
+                pass
     return _session_out(u, request)
 
 
@@ -170,7 +179,7 @@ def change_password(body: PasswordIn, actor=Depends(get_actor)):
 class ProfileIn(BaseModel):
     name: Optional[str] = Field(None, min_length=2, max_length=60)
     phone: Optional[str] = Field(None, max_length=20)
-    avatar: Optional[str] = Field(None, pattern="^#[0-9a-fA-F]{6}$")
+    avatar: Optional[str] = Field(None, max_length=90000)   # "#rrggbb" colour, https picture link, or a small uploaded photo (data URL)
     area_note: Optional[str] = Field(None, max_length=200)
 
 
@@ -180,6 +189,10 @@ def patch_profile(body: ProfileIn, actor=Depends(get_actor)):
     if body.phone is not None and body.phone and not re.fullmatch(r"\+?[0-9][0-9 \-]{6,18}", body.phone.strip()):
         raise HTTPException(422, "Phone number looks wrong. Example: 0300-1234567")
     vals = {k: (v.strip() if isinstance(v, str) else v) for k, v in body.model_dump(exclude_none=True).items()}
+    av = vals.get("avatar")
+    if av is not None and av != "" and not (re.fullmatch(r"#[0-9a-fA-F]{6}", av) or (av.startswith("https://") and len(av) <= 400)
+                                           or (re.match(r"data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$", av) and len(av) <= 70000)):
+        raise HTTPException(422, "Profile photo must be a JPG, PNG or WEBP under about 50 KB.")
     if vals:
         db.run(f"update users set {', '.join(k + '=?' for k in vals)} where id=?", (*vals.values(), a["id"]))
     return row_user(db.one("select * from users where id=?", (a["id"],)))
