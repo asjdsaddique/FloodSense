@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import secrets
 import time
@@ -95,6 +96,50 @@ def login(body: LoginIn, request: Request):
     if not u["active"]:
         raise HTTPException(403, "This account has been disabled. Contact an administrator.")
     _attempts.pop(f"login:{email}:{_ip(request)}", None)
+    return _session_out(u, request)
+
+
+class GoogleIn(BaseModel):
+    access_token: str = Field(..., min_length=20, max_length=4000)
+
+
+def _supabase_identity(token: str) -> Dict:
+    """Ask Supabase Auth who owns this access token (proves the Google sign-in really happened)."""
+    import urllib.request
+    base = os.environ.get("SUPABASE_URL", "").rstrip("/")
+    key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_ANON_KEY") or os.environ.get("NEXT_PUBLIC_SUPABASE_ANON_KEY", "")
+    if not base or not key:
+        raise HTTPException(503, "Google sign-in is not set up on the server. Add SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY to the Railway variables.")
+    try:
+        r = urllib.request.Request(f"{base}/auth/v1/user", headers={"apikey": key, "Authorization": f"Bearer {token}"})
+        return json.loads(urllib.request.urlopen(r, timeout=8).read())
+    except Exception:
+        raise HTTPException(401, "Google sign-in could not be verified. Please try again.")
+
+
+@router.post("/api/auth/google")
+def google_login(body: GoogleIn, request: Request):
+    """Sign in (or create the account) with the Supabase session you got after 'Continue with Google'."""
+    _throttle("google:" + _ip(request), limit=20)
+    au = _supabase_identity(body.access_token)
+    email = (au.get("email") or "").strip().lower()
+    meta = au.get("user_metadata") or {}
+    if not email or not EMAIL_RE.match(email) or not (au.get("email_confirmed_at") or au.get("confirmed_at") or meta.get("email_verified")):
+        raise HTTPException(401, "Your Google account has no verified e-mail address.")
+    u = db.one("select * from users where lower(email)=?", (email,))
+    if not u:
+        uid = "u-" + secrets.token_hex(5)
+        name = (meta.get("full_name") or meta.get("name") or email.split("@")[0])[:60]
+        db.run("insert into users(id,name,email,role,lang,created_at) values(?,?,?,?,?,?)", (uid, name, email, "citizen", "en", db.now()))
+        if meta.get("avatar_url") or meta.get("picture"):
+            try:
+                db.run("update users set avatar=? where id=?", ((meta.get("avatar_url") or meta.get("picture"))[:300], uid))
+            except Exception:
+                pass
+        db.log({"name": name, "role": "citizen"}, "account_created_google", "user", uid)
+        u = db.one("select * from users where id=?", (uid,))
+    elif not u["active"]:
+        raise HTTPException(403, "This account has been disabled. Contact an administrator.")
     return _session_out(u, request)
 
 

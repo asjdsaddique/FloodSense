@@ -68,7 +68,9 @@ def _warm() -> None:
 def _preload_image_model() -> None:
     """Download (if FLOOD_MODEL_URL is set) and load the photo model right after start, so the first visitor does not wait."""
     import importlib.util
-    from app.services.image_model import CLIP_PKL, ensure_image_model
+    from app.services.image_model import CLIP_PKL, ENABLED, ensure_image_model
+    if not ENABLED:
+        return
     if importlib.util.find_spec("torch") is None or not (CLIP_PKL.exists() or os.environ.get("FLOOD_MODEL_URL")):
         return
     try:
