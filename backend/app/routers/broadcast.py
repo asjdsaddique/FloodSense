@@ -227,3 +227,13 @@ def active(city: Optional[str] = None):
     rows = db.q("select id,city_id,city_name,severity,title,body,sound,created_at from broadcasts where expires_at>? and (city_id is null or city_id=?) "
                 "order by created_at desc limit 5", (now, city or "-"))
     return rows
+
+
+@router.get("/api/broadcast/feed")
+def feed(city: Optional[str] = None, limit: int = 30):
+    """Public list of recent alerts (last 30 days) for a city and for everyone. Powers the alert centre, unread counts and detail pages."""
+    from datetime import timedelta
+    since = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    limit = max(1, min(int(limit), 60))
+    return db.q("select id,city_id,city_name,severity,title,body,sound,created_at from broadcasts where created_at>? and (city_id is null or city_id=?) "
+                "order by created_at desc limit ?", (since, city or "-", limit))
