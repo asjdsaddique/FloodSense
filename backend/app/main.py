@@ -79,6 +79,8 @@ def _preload_image_model() -> None:
         print("image model preload skipped:", e)
 
 
+from app.core import diag as _diag
+_diag.log_startup()                                       # prints every missing / wrong setting with the fix, in the server log
 threading.Thread(target=_warm, daemon=True).start()
 threading.Thread(target=_preload_image_model, daemon=True).start()
 

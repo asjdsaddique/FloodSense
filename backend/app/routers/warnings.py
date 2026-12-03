@@ -172,42 +172,15 @@ def deliver(draft_id: str, actor: Optional[Dict], via: str) -> Dict:
 
 
 def _mailer() -> Optional[str]:
-    """Resend (needs a verified domain) or plain SMTP (Gmail / Brevo free: no domain needed)."""
-    if os.environ.get("RESEND_API_KEY"):
-        return "resend"
-    if os.environ.get("SMTP_HOST"):
-        return "smtp"
-    return None
+    """Brevo API (free, no domain, works on every Railway plan), Resend (needs a domain) or SMTP (Railway Pro only)."""
+    from app.services import mailer
+    return mailer.provider()
 
 
 def _send_mail(kind: str, to: str, d: Dict) -> tuple:
-    return _resend(os.environ["RESEND_API_KEY"], to, d) if kind == "resend" else _smtp(to, d)
-
-
-def _smtp(to: str, d: Dict) -> tuple:
-    import smtplib
-    from email.message import EmailMessage
-    host, port = os.environ["SMTP_HOST"], int(os.environ.get("SMTP_PORT", "587"))
-    user, pw = os.environ.get("SMTP_USER"), os.environ.get("SMTP_PASS")
-    sender = os.environ.get("SMTP_FROM") or user or "alerts@localhost"
-    m = EmailMessage()
-    m["Subject"], m["From"], m["To"] = f"{d['title_en']} | {d['title_ur']}", sender, to
-    m.set_content(f"{d['body_en']}\n\n{d['body_ur']}\n\nApproved by a District Officer. Official NDMA/PMD warnings take priority.")
-    m.add_alternative(f"<p>{d['body_en']}</p><p dir='rtl' style='font-size:18px'>{d['body_ur']}</p><p style='color:#64748b;font-size:12px'>Approved by a District Officer. Official NDMA/PMD warnings take priority.</p>", subtype="html")
-    try:
-        if port == 465:
-            srv = smtplib.SMTP_SSL(host, port, timeout=12)
-        else:
-            srv = smtplib.SMTP(host, port, timeout=12)
-            if os.environ.get("SMTP_STARTTLS", "1") != "0":
-                srv.starttls()
-        with srv:
-            if user and pw:
-                srv.login(user, pw)
-            srv.send_message(m)
-        return True, "smtp ok"
-    except Exception as e:
-        return False, f"smtp error: {type(e).__name__}"
+    from app.services import mailer
+    html = f"<p>{d['body_en']}</p><p dir='rtl' style='font-size:18px'>{d['body_ur']}</p><p style='color:#64748b;font-size:12px'>Approved by a District Officer. Official NDMA/PMD warnings take priority.</p>"
+    return mailer.send(to, f"{d['title_en']} | {d['title_ur']}", f"{d['body_en']}\n\n{d['body_ur']}", html)
 
 
 class MailTestIn(BaseModel):
@@ -219,7 +192,7 @@ def email_test(body: MailTestIn, actor=Depends(get_actor)):
     a = need(actor, "officer", "admin")
     kind = _mailer()
     if not kind:
-        raise HTTPException(503, "No mail provider configured on the API. Set SMTP_HOST (free: Brevo or Gmail) or RESEND_API_KEY.")
+        raise HTTPException(503, "No mail provider configured on the API. Set BREVO_API_KEY (free, works on Railway Free/Hobby).")
     to = body.to or a.get("email")
     if not to:
         raise HTTPException(422, "No recipient: give an address or sign in with an account that has an e-mail.")
@@ -227,19 +200,6 @@ def email_test(body: MailTestIn, actor=Depends(get_actor)):
     if not ok:
         raise HTTPException(502, why)
     return {"ok": True, "provider": kind, "to": to}
-
-
-def _resend(key: str, to: str, d: Dict) -> tuple:
-    try:
-        req = urllib.request.Request("https://api.resend.com/emails", method="POST",
-                                     data=json.dumps({"from": os.environ.get("RESEND_FROM", "FloodSense <alerts@example.com>"), "to": [to],
-                                                      "subject": f"{d['title_en']} | {d['title_ur']}",
-                                                      "html": f"<p>{d['body_en']}</p><p dir='rtl' style='font-size:18px'>{d['body_ur']}</p><p style='color:#64748b;font-size:12px'>Approved by a District Officer. Official NDMA/PMD warnings take priority.</p>"}).encode(),
-                                     headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
-        urllib.request.urlopen(req, timeout=8).read()
-        return True, "resend ok"
-    except Exception as e:
-        return False, f"resend error: {type(e).__name__}"
 
 
 @router.post("/api/alerts/drafts/{draft_id}/approve")

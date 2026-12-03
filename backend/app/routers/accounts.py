@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -113,7 +114,8 @@ def _supabase_identity(token: str) -> Dict:
     try:
         r = urllib.request.Request(f"{base}/auth/v1/user", headers={"apikey": key, "Authorization": f"Bearer {token}"})
         return json.loads(urllib.request.urlopen(r, timeout=8).read())
-    except Exception:
+    except Exception as e:
+        logging.getLogger("floodsense").warning("google sign-in: Supabase refused the token (%s). Check SUPABASE_URL is the same project as the website and SUPABASE_SERVICE_ROLE_KEY is its service_role key", type(e).__name__ + (f" HTTP {e.code}" if hasattr(e, "code") else ""))
         raise HTTPException(401, "Google sign-in could not be verified. Please try again.")
 
 
@@ -391,9 +393,48 @@ def _make_city(body: CityIn, owner_id: Optional[str], by: Dict) -> Dict:
     return find_city(cid)  # type: ignore[return-value]
 
 
+DEVICE_RE = re.compile(r"^[A-Za-z0-9_-]{12,64}$")
+
+
 @router.get("/api/cities")
-def cities(actor=Depends(get_actor)):
-    return [public_city(c) for c in all_cities(actor["id"] if actor else None)]
+def cities(actor=Depends(get_actor), device: Optional[str] = None):
+    """Presets + admin-added cities + your own saved places (signed in) or this device's saved places (guest)."""
+    owner = actor["id"] if actor else ("g:" + device if device and DEVICE_RE.match(device) else None)
+    return [public_city(c) for c in all_cities(owner)]
+
+
+# ------------------------------------------------------------------ guest places (no account: the device id is the owner)
+class GuestCityIn(CityIn):
+    device_id: str = Field(..., min_length=12, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+@router.post("/api/guest/cities")
+def guest_save_place(body: GuestCityIn, request: Request):
+    """A guest searches a town and saves it on this device. When the guest signs in later the places move to the account."""
+    _throttle("gcity:" + _ip(request), limit=20, window=3600)
+    owner = "g:" + body.device_id
+    n = db.one("select count(*) n from custom_cities where owner_id=? and active=1", (owner,))["n"]
+    existing = db.one("select id from custom_cities where owner_id=? and active=1 and abs(lat-?)<0.03 and abs(lon-?)<0.03", (owner, body.lat, body.lon))
+    if not existing and n >= 3:
+        raise HTTPException(409, "Guests can save up to 3 places. Remove one, or sign in to save up to 20.")
+    c = find_city(existing["id"]) if existing else _make_city(body, owner, {"id": owner})
+    return {"city": public_city(c)}
+
+
+@router.get("/api/guest/cities")
+def guest_places(device_id: str):
+    if not DEVICE_RE.match(device_id):
+        raise HTTPException(422, "Bad device id")
+    return [public_city(_row_city(r)) for r in db.q("select * from custom_cities where owner_id=? and active=1 order by name", ("g:" + device_id,))]
+
+
+@router.delete("/api/guest/cities/{cid}")
+def guest_remove_place(cid: str, device_id: str):
+    if not DEVICE_RE.match(device_id):
+        raise HTTPException(422, "Bad device id")
+    db.run("update custom_cities set active=0 where id=? and owner_id=?", (cid, "g:" + device_id))
+    CITY_VERSION[0] += 1
+    return {"ok": True}
 
 
 @router.post("/api/my/cities")

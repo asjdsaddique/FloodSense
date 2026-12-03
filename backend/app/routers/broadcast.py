@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import re
 import os
 import secrets
 import threading
@@ -23,6 +24,8 @@ from pydantic import BaseModel, Field
 from app.core.auth import STAFF, get_actor, need
 from app.db import database as db
 from app.routers import accounts
+from app.core import diag
+from app.services import mailer
 from app.services.push_fcm import fcm_configured, fcm_send
 
 router = APIRouter()
@@ -35,7 +38,7 @@ def _push_ready() -> bool:
 
 
 def _mail_kind() -> Optional[str]:
-    return "resend" if os.environ.get("RESEND_API_KEY") else ("smtp" if os.environ.get("SMTP_HOST") else None)
+    return mailer.provider()
 
 
 def _channels() -> Dict:
@@ -52,6 +55,22 @@ class DeviceIn(BaseModel):
     lang: Optional[str] = Field(None, max_length=4)
 
 
+def _convert_guest(actor: dict, row: dict) -> None:
+    """Guest -> signed-in user: move the places the guest saved on this device to the account, and keep the guest's city
+    as the account's home city when the account has none. Nothing is deleted; the device id stays the same."""
+    owner = "g:" + row["id"]
+    moved = db.q("select id from custom_cities where owner_id=? and active=1 order by created_at", (owner,))
+    if moved:
+        db.run("update custom_cities set owner_id=?, created_by=? where owner_id=? and active=1", (actor["id"], actor["id"], owner))
+        accounts.CITY_VERSION[0] += 1
+    mine = db.one("select city_id from users where id=?", (actor["id"],)) or {}
+    home = row.get("city_id") or (moved[0]["id"] if moved else None)
+    if home and not mine.get("city_id"):
+        db.run("update users set city_id=? where id=?", (home, actor["id"]))
+    db.run("update devices set converted_at=? where id=?", (db.now(), row["id"]))
+    db.log(actor, "guest_converted", "device", row["id"], {"places_moved": len(moved), "city": home})
+
+
 @router.post("/api/devices/register")
 def device_register(body: DeviceIn, request: Request, actor=Depends(get_actor)):
     """Called by the website on every visit. Keeps one row per browser: city, installed-as-app, push on/off."""
@@ -59,6 +78,9 @@ def device_register(body: DeviceIn, request: Request, actor=Depends(get_actor)):
     now = db.now()
     row = db.one("select * from devices where id=?", (body.device_id,))
     uid = actor["id"] if actor else None
+    if row and uid and not row["user_id"]:
+        _convert_guest(actor, row)                     # a guest just signed in: their data now belongs to the account
+        row = db.one("select * from devices where id=?", (body.device_id,))
     if not row:
         db.run("insert into devices(id,city_id,push_id,installed,push_on,user_id,lang,ua,created_at,last_seen) values(?,?,?,?,?,?,?,?,?,?)",
                (body.device_id, body.city_id, body.push_id, int(bool(body.installed)), int(bool(body.push_on)), uid,
@@ -86,7 +108,8 @@ def device_stats(actor=Depends(get_actor)):
         "guests": one("select count(*) n from devices where user_id is null"), "signed_in": one("select count(*) n from devices where user_id is not null"),
         "accounts": one("select count(*) n from users where active=1"),
         "emailable": one("select count(*) n from users where active=1 and alerts_on=1 and email is not null and email<>'' and email not like '%@example.com'"),
-        "by_city": [{k: (int(v) if isinstance(v, (int, float)) and k != "city" else v) for k, v in r.items()} for r in by_city],
+        "by_city": [{**{k: (int(v) if isinstance(v, (int, float)) and k != "city" else v) for k, v in r.items()},
+                     "name": (accounts.find_city(r["city"]) or {}).get("name")} for r in by_city],
         "channels": _channels(),
     }
 
@@ -111,52 +134,57 @@ def _city_name(cid: Optional[str]) -> str:
     return cid
 
 
+def _clean(v: str) -> str:
+    return (v or "").strip().strip("\"'").strip()
+
+
+def _os_call(url: str, key: str, scheme: str, payload: Optional[Dict]) -> Dict:
+    req = urllib.request.Request(url, method="POST" if payload is not None else "GET", data=json.dumps(payload).encode() if payload is not None else None,
+                                 headers={"Authorization": f"{scheme} {key}", "Content-Type": "application/json", "Accept": "application/json"})
+    return json.loads(urllib.request.urlopen(req, timeout=15).read() or b"{}")
+
+
+def _os_request(url: str, payload: Optional[Dict]) -> Dict:
+    """Calls OneSignal. New keys (os_v2_...) use 'Key', old base64 keys use 'Basic'; if one is refused the other is tried."""
+    key = _clean(os.environ.get("ONESIGNAL_REST_API_KEY", ""))
+    first = "Key" if key.startswith("os_") else "Basic"
+    last: Exception = RuntimeError("no attempt")
+    for scheme in (first, "Basic" if first == "Key" else "Key"):
+        try:
+            return _os_call(url, key, scheme, payload)
+        except urllib.error.HTTPError as e:                              # type: ignore[attr-defined]
+            body = e.read().decode("utf8", "ignore")[:200]
+            if e.code in (401, 403):
+                last = RuntimeError("OneSignal rejected the REST API key. In OneSignal > Settings > Keys & IDs copy the App API Key (starts with os_v2_app_) of the app whose App ID is in ONESIGNAL_APP_ID. No quotes or spaces. Then redeploy Railway.")
+                continue
+            raise RuntimeError(f"OneSignal HTTP {e.code}: {body}")
+    raise last
+
+
 def _onesignal(b: Dict, site: str) -> Dict:
-    payload: Dict = {"app_id": os.environ["ONESIGNAL_APP_ID"], "target_channel": "push", "headings": {"en": b["title"]}, "contents": {"en": b["body"]},
-                     "priority": 10, "ttl": 86400, "url": site or None,
-                     "ios_sound": "default", "android_visibility": 1}
+    app_id = _clean(os.environ.get("ONESIGNAL_APP_ID", ""))
+    if not re.fullmatch(r"[0-9a-fA-F-]{36}", app_id):
+        return {"ok": False, "recipients": 0, "errors": "ONESIGNAL_APP_ID is not an App ID (it looks like 202d4f61-1ca9-42df-9d36-bb17d8123abc). Copy it from OneSignal > Settings > Keys & IDs."}
+    payload: Dict = {"app_id": app_id, "target_channel": "push", "headings": {"en": b["title"]}, "contents": {"en": b["body"]},
+                     "priority": 10, "ttl": 86400, "url": site or None, "ios_sound": "default", "android_visibility": 1}
     if b["city_id"]:
         payload["filters"] = [{"field": "tag", "key": "city", "relation": "=", "value": b["city_id"]}]
     else:
         payload["included_segments"] = ["Subscribed Users"]
     payload = {k: v for k, v in payload.items() if v is not None}
-    req = urllib.request.Request("https://api.onesignal.com/notifications?c=push", method="POST", data=json.dumps(payload).encode(),
-                                 headers={"Authorization": f"Key {os.environ['ONESIGNAL_REST_API_KEY']}", "Content-Type": "application/json"})
     try:
-        j = json.loads(urllib.request.urlopen(req, timeout=15).read())
-        return {"ok": bool(j.get("id")), "recipients": j.get("recipients", 0), "id": j.get("id"), "errors": j.get("errors")}
-    except urllib.error.HTTPError as e:                                   # type: ignore[attr-defined]
-        return {"ok": False, "recipients": 0, "errors": e.read().decode()[:200]}
+        j = _os_request("https://api.onesignal.com/notifications?c=push", payload)
+        errs = j.get("errors")
+        if errs and not j.get("id"):
+            txt = json.dumps(errs)
+            errs = "Nobody is subscribed for this city yet: open the site, choose the city in Settings and turn push on." if "not subscribed" in txt.lower() or "no subscribed" in txt.lower() else txt[:200]
+        return {"ok": bool(j.get("id")), "recipients": j.get("recipients", 0), "id": j.get("id"), "errors": errs}
     except Exception as e:                                                # noqa: BLE001
-        return {"ok": False, "recipients": 0, "errors": f"{type(e).__name__}"}
+        return {"ok": False, "recipients": 0, "errors": str(e)[:300]}
 
 
-def _send_email(kind: str, to: str, subject: str, text: str) -> bool:
-    try:
-        if kind == "resend":
-            html = f"<p style='font:16px Arial'>{text}</p><p style='color:#64748b;font-size:12px'>FloodSense alert. Official NDMA/PMD warnings take priority.</p>"
-            req = urllib.request.Request("https://api.resend.com/emails", method="POST",
-                                         data=json.dumps({"from": os.environ.get("RESEND_FROM", "FloodSense <onboarding@resend.dev>"), "to": [to], "subject": subject, "html": html}).encode(),
-                                         headers={"Authorization": "Bearer " + os.environ["RESEND_API_KEY"], "Content-Type": "application/json"})
-            urllib.request.urlopen(req, timeout=12).read()
-            return True
-        import smtplib
-        from email.message import EmailMessage
-        host, port = os.environ["SMTP_HOST"], int(os.environ.get("SMTP_PORT", "587"))
-        user, pw = os.environ.get("SMTP_USER"), os.environ.get("SMTP_PASS")
-        m = EmailMessage()
-        m["Subject"], m["From"], m["To"] = subject, os.environ.get("SMTP_FROM") or user or "alerts@localhost", to
-        m.set_content(text + "\n\nFloodSense alert. Official NDMA/PMD warnings take priority.")
-        srv = smtplib.SMTP_SSL(host, port, timeout=12) if port == 465 else smtplib.SMTP(host, port, timeout=12)
-        with srv:
-            if port != 465 and os.environ.get("SMTP_STARTTLS", "1") != "0":
-                srv.starttls()
-            if user and pw:
-                srv.login(user, pw)
-            srv.send_message(m)
-        return True
-    except Exception:                                                     # noqa: BLE001
-        return False
+def _send_email(kind: str, to: str, subject: str, text: str) -> tuple:
+    return mailer.send(to, subject, text)
 
 
 def _deliver(bid: str, b: Dict, want_push: bool, want_mail: bool) -> None:
@@ -169,8 +197,11 @@ def _deliver(bid: str, b: Dict, want_push: bool, want_mail: bool) -> None:
                 r = _onesignal(b, os.environ.get("SITE_URL") or os.environ.get("NEXT_PUBLIC_SITE_URL", ""))
                 detail["onesignal"] = r
                 pushed += int(r.get("recipients") or 0)
+                if not r.get("ok") or not r.get("recipients"):
+                    diag.log.warning("alert %s: push NOT delivered: %s", bid, r.get("errors") or "0 subscribed devices matched this city")
             else:
                 detail["onesignal"] = "not configured (ONESIGNAL_APP_ID / ONESIGNAL_REST_API_KEY missing on the API)"
+                diag.log.error("alert %s: push skipped: ONESIGNAL_APP_ID / ONESIGNAL_REST_API_KEY missing on the API -> add both on Railway", bid)
             if fcm_configured():
                 where = "and city_id=?" if b["city_id"] else ""
                 us = db.q(f"select id from users where active=1 and alerts_on=1 {where}", (b["city_id"],) if b["city_id"] else ())
@@ -182,17 +213,25 @@ def _deliver(bid: str, b: Dict, want_push: bool, want_mail: bool) -> None:
         if want_mail:
             kind = _mail_kind()
             if not kind:
-                detail["email"] = "no mail provider (set SMTP_HOST or RESEND_API_KEY on the API)"
+                diag.log.error("alert %s: e-mail skipped: no mail provider -> set BREVO_API_KEY + BREVO_FROM on Railway", bid)
+                detail["email"] = "no mail provider: set BREVO_API_KEY on Railway (works on every plan)"
             else:
                 where = "and city_id=?" if b["city_id"] else ""
                 us = db.q("select email from users where active=1 and alerts_on=1 and email is not null and email<>'' and email not like '%@example.com' "
                           f"{where} limit 300", (b["city_id"],) if b["city_id"] else ())
                 subject = f"[{b['severity'].upper()}] {b['title']}"
+                why = ""
                 for u in us:
-                    mailed += 1 if _send_email(kind, u["email"], subject, b["body"]) else 0
-                detail["email"] = f"{mailed} of {len(us)} sent via {kind}"
+                    ok, msg = _send_email(kind, u["email"], subject, b["body"])
+                    mailed += 1 if ok else 0
+                    if not ok and not why:
+                        why = msg
+                detail["email"] = f"{mailed} of {len(us)} sent via {kind}" if us else "no signed-in account with alerts on in this city (guests have no e-mail)"
+                if why:
+                    detail["email_error"] = why
     except Exception as e:                                                # noqa: BLE001
         detail["error"] = f"{type(e).__name__}: {e}"
+        diag.log.exception("alert %s: delivery crashed", bid)
     db.run("update broadcasts set push_sent=?, email_sent=?, detail=? where id=?", (pushed, mailed, json.dumps(detail, ensure_ascii=False)[:900], bid))
 
 
@@ -237,3 +276,69 @@ def feed(city: Optional[str] = None, limit: int = 30):
     limit = max(1, min(int(limit), 60))
     return db.q("select id,city_id,city_name,severity,title,body,sound,created_at from broadcasts where created_at>? and (city_id is null or city_id=?) "
                 "order by created_at desc limit ?", (since, city or "-", limit))
+
+
+def _device_kind(ua: str) -> str:
+    u = (ua or "").lower()
+    os_ = "Android" if "android" in u else "iPhone/iPad" if ("iphone" in u or "ipad" in u) else "Windows" if "windows" in u else "Mac" if "mac os" in u else "Linux" if "linux" in u else "Other"
+    br = "Edge" if "edg/" in u else "Chrome" if "chrome" in u else "Safari" if "safari" in u else "Firefox" if "firefox" in u else ""
+    return f"{os_} {br}".strip()
+
+
+@router.get("/api/devices/list")
+def device_list(kind: str = "all", city: Optional[str] = None, q: Optional[str] = None, limit: int = 200, actor=Depends(get_actor)):
+    """Staff: every device that opened FloodSense (guests and signed-in), newest activity first."""
+    need(actor, *STAFF)
+    limit = max(1, min(int(limit), 500))
+    where, args = [], []
+    if kind == "guests":
+        where.append("d.user_id is null")
+    elif kind == "converted":
+        where.append("d.converted_at is not null")
+    elif kind == "signed_in":
+        where.append("d.user_id is not null")
+    elif kind == "installed":
+        where.append("d.installed=1")
+    elif kind == "push":
+        where.append("d.push_on=1")
+    if city:
+        where.append("d.city_id=?"); args.append(city)
+    if q:
+        where.append("(upper(d.id) like ? or lower(coalesce(u.email,'')) like ? or lower(coalesce(u.name,'')) like ?)")
+        args += [f"{q.strip().upper()}%", f"%{q.strip().lower()}%", f"%{q.strip().lower()}%"]
+    sql = ("select d.*, u.name user_name, u.email user_email, "
+           "(select count(*) from custom_cities c where c.owner_id=('g:'||d.id) and c.active=1) guest_places "
+           "from devices d left join users u on u.id=d.user_id" + (" where " + " and ".join(where) if where else "") +
+           " order by d.last_seen desc limit ?")
+    out = []
+    for r in db.q(sql, (*args, limit)):
+        c = accounts.find_city(r["city_id"]) if r.get("city_id") else None
+        out.append({"id": r["id"], "label": "G-" + r["id"][:6].upper(), "city_id": r.get("city_id"), "city": c["name"] if c else None,
+                    "installed": bool(r["installed"]), "push_on": bool(r["push_on"]), "lang": r["lang"], "device": _device_kind(r.get("ua") or ""),
+                    "user_id": r.get("user_id"), "user_name": r.get("user_name"), "user_email": r.get("user_email"),
+                    "converted_at": r.get("converted_at"), "places": r.get("guest_places") or 0, "first_seen": r["created_at"], "last_seen": r["last_seen"]})
+    return out
+
+
+@router.post("/api/broadcast/test")
+def test_channels(actor=Depends(get_actor)):
+    """Admin: check push and e-mail right now and say exactly what is wrong."""
+    a = need(actor, *STAFF)
+    out: Dict = {}
+    if not _push_ready():
+        out["push"] = {"ok": False, "message": "Not configured: add ONESIGNAL_APP_ID and ONESIGNAL_REST_API_KEY on Railway."}
+    else:
+        try:
+            _os_request(f"https://api.onesignal.com/notifications?app_id={_clean(os.environ.get('ONESIGNAL_APP_ID', ''))}&limit=1", None)
+            out["push"] = {"ok": True, "message": "OneSignal accepted the key."}
+        except Exception as e:                                            # noqa: BLE001
+            out["push"] = {"ok": False, "message": str(e)[:300]}
+    kind = mailer.provider()
+    if not kind:
+        out["email"] = {"ok": False, "provider": None, "message": "No provider: add BREVO_API_KEY and BREVO_FROM on Railway."}
+    elif not a.get("email"):
+        out["email"] = {"ok": False, "provider": kind, "message": "Your account has no e-mail address to send the test to."}
+    else:
+        ok, msg = mailer.send(a["email"], "FloodSense test e-mail", "E-mail alerts are working.")
+        out["email"] = {"ok": ok, "provider": kind, "to": a["email"], "message": "Sent. Check the inbox and Spam." if ok else msg}
+    return out
