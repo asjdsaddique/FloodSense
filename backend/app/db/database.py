@@ -95,7 +95,7 @@ create table if not exists iot_devices(
   created_by text, created_at text not null);
 create table if not exists devices(
   id text primary key, city_id text, push_id text, installed integer not null default 0, push_on integer not null default 0,
-  user_id text, lang text not null default 'en', ua text, created_at text not null, last_seen text not null, converted_at text);
+  user_id text, lang text not null default 'en', ua text, created_at text not null, last_seen text not null, converted_at text, ip text, visits integer not null default 1);
 create index if not exists devices_city on devices(city_id);
 create table if not exists broadcasts(
   id text primary key, city_id text, city_name text, severity text not null, title text not null, body text not null,
@@ -214,6 +214,8 @@ def _connect_pg():
     for stmt in [x.strip() for x in SCHEMA.split(";\n") if x.strip()]:
         c.execute(_pg_ddl(stmt))
     c.execute("alter table devices add column if not exists converted_at text")
+    c.execute("alter table devices add column if not exists ip text")
+    c.execute("alter table devices add column if not exists visits integer not null default 1")
     c.execute("alter table users add column if not exists pw_hash text")
     for col in ("pw_salt", "phone", "avatar", "area_note"):
         c.execute(f"alter table users add column if not exists {col} text")
@@ -236,8 +238,10 @@ def _connect_sqlite() -> sqlite3.Connection:
     for col in ("pw_hash", "pw_salt", "phone", "avatar", "area_note"):
         if col not in cols:
             c.execute(f"alter table users add column {col} text")
-    if "converted_at" not in {r[1] for r in c.execute("pragma table_info(devices)")}:
-        c.execute("alter table devices add column converted_at text")
+    dcols = {r[1] for r in c.execute("pragma table_info(devices)")}
+    for col, ddl in (("converted_at", "text"), ("ip", "text"), ("visits", "integer not null default 1")):
+        if col not in dcols:
+            c.execute(f"alter table devices add column {col} {ddl}")
     scols = {r[1] for r in c.execute("pragma table_info(sessions)")}
     for col in ("ua", "last_seen"):
         if col not in scols:

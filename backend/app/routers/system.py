@@ -66,7 +66,6 @@ def data_sources():
         {"name": "Brevo e-mail (HTTPS API)", "kind": "alerts", "key": "BREVO_API_KEY + BREVO_FROM", "on": ok("BREVO_API_KEY"), "use": "e-mail alerts, no domain, works on every Railway plan"},
         {"name": "Resend e-mail", "kind": "alerts", "key": "RESEND_API_KEY", "on": ok("RESEND_API_KEY"), "use": "e-mail alerts"},
         {"name": "SMTP e-mail (Brevo / Gmail)", "kind": "alerts", "key": "SMTP_HOST + SMTP_USER + SMTP_PASS", "on": ok("SMTP_HOST", "SMTP_USER", "SMTP_PASS"), "use": "free e-mail alerts"},
-        {"name": "Firebase push (FCM)", "kind": "alerts", "key": "FIREBASE_PROJECT_ID + FIREBASE_SERVICE_ACCOUNT_JSON", "on": ok("FIREBASE_PROJECT_ID", "FIREBASE_SERVICE_ACCOUNT_JSON"), "use": "phone push alerts"},
         {"name": "Anthropic Claude (optional AI text)", "kind": "ai", "key": "ANTHROPIC_API_KEY", "on": ok("ANTHROPIC_API_KEY"), "use": "warning drafts"},
     ]
     return {"items": items}

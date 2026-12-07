@@ -4,7 +4,6 @@
 * An admin/officer sends a broadcast to one city (or all). Delivery:
     - in-app popup + alarm sound  : any open FloodSense page polls /api/broadcast/active (works for guests, needs no setup)
     - push (OneSignal)            : devices tagged with that city, guests included (needs ONESIGNAL_* on this server)
-    - phone push (Firebase)       : signed-in users who registered a device token, if FIREBASE_* is set
     - e-mail                      : signed-in accounts of that city that have an address (guests have none), via Resend or SMTP
 """
 from __future__ import annotations
@@ -26,7 +25,6 @@ from app.db import database as db
 from app.routers import accounts
 from app.core import diag
 from app.services import mailer
-from app.services.push_fcm import fcm_configured, fcm_send
 
 router = APIRouter()
 SEV = ("info", "warning", "danger")
@@ -42,7 +40,7 @@ def _mail_kind() -> Optional[str]:
 
 
 def _channels() -> Dict:
-    return {"onesignal": _push_ready(), "firebase": fcm_configured(), "email": _mail_kind(), "inapp": True}
+    return {"onesignal": _push_ready(), "email": _mail_kind(), "inapp": True}
 
 
 # ------------------------------------------------------------------ devices (guests included)
@@ -71,6 +69,22 @@ def _convert_guest(actor: dict, row: dict) -> None:
     db.log(actor, "guest_converted", "device", row["id"], {"places_moved": len(moved), "city": home})
 
 
+def _client_ip(request: Request) -> str:
+    """The visitor's public IP as Railway sees it. Browsers never reveal a MAC address, so IP + browser + the anonymous device id is what FloodSense can know.
+    Set DEVICE_STORE_IP=0 on Railway to stop storing IP addresses."""
+    if os.environ.get("DEVICE_STORE_IP", "1").strip() in ("0", "false", "no"):
+        return ""
+    fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    return (fwd or (request.client.host if request.client else ""))[:64]
+
+
+def _gap_minutes(iso: Optional[str]) -> float:
+    try:
+        return (datetime.now(timezone.utc) - datetime.fromisoformat(iso)).total_seconds() / 60
+    except Exception:                                                                    # noqa: BLE001
+        return 999.0
+
+
 @router.post("/api/devices/register")
 def device_register(body: DeviceIn, request: Request, actor=Depends(get_actor)):
     """Called by the website on every visit. Keeps one row per browser: city, installed-as-app, push on/off."""
@@ -82,15 +96,17 @@ def device_register(body: DeviceIn, request: Request, actor=Depends(get_actor)):
         _convert_guest(actor, row)                     # a guest just signed in: their data now belongs to the account
         row = db.one("select * from devices where id=?", (body.device_id,))
     if not row:
-        db.run("insert into devices(id,city_id,push_id,installed,push_on,user_id,lang,ua,created_at,last_seen) values(?,?,?,?,?,?,?,?,?,?)",
+        db.run("insert into devices(id,city_id,push_id,installed,push_on,user_id,lang,ua,created_at,last_seen,ip,visits) values(?,?,?,?,?,?,?,?,?,?,?,?)",
                (body.device_id, body.city_id, body.push_id, int(bool(body.installed)), int(bool(body.push_on)), uid,
-                body.lang or "en", (request.headers.get("user-agent") or "")[:160], now, now))
+                body.lang or "en", (request.headers.get("user-agent") or "")[:160], now, now, _client_ip(request), 1))
     else:
-        db.run("update devices set city_id=?, push_id=?, installed=?, push_on=?, user_id=?, lang=?, last_seen=? where id=?",
+        new_visit = _gap_minutes(row.get("last_seen")) >= 30          # a new visit = back after at least 30 minutes
+        db.run("update devices set city_id=?, push_id=?, installed=?, push_on=?, user_id=?, lang=?, last_seen=?, ip=?, visits=? where id=?",
                (body.city_id if body.city_id is not None else row["city_id"], body.push_id or row["push_id"],
                 int(body.installed) if body.installed is not None else row["installed"],
                 int(body.push_on) if body.push_on is not None else row["push_on"],
-                uid or row["user_id"], body.lang or row["lang"], now, body.device_id))
+                uid or row["user_id"], body.lang or row["lang"], now, _client_ip(request) or row.get("ip"),
+                int(row.get("visits") or 1) + (1 if new_visit else 0), body.device_id))
     return {"ok": True}
 
 
@@ -106,6 +122,10 @@ def device_stats(actor=Depends(get_actor)):
         "devices": total, "active_7d": one("select count(*) n from devices where last_seen>=?", (week,)),
         "installed": one("select count(*) n from devices where installed=1"), "push_on": one("select count(*) n from devices where push_on=1"),
         "guests": one("select count(*) n from devices where user_id is null"), "signed_in": one("select count(*) n from devices where user_id is not null"),
+        "new_today": one("select count(*) n from devices where created_at>=?", (datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),)),
+        "returning": one("select count(*) n from devices where visits>1"),
+        "online_now": one("select count(*) n from devices where last_seen>=?", ((datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat(),)),
+        "unique_ips": one("select count(distinct ip) n from devices where ip is not null and ip<>''"),
         "accounts": one("select count(*) n from users where active=1"),
         "emailable": one("select count(*) n from users where active=1 and alerts_on=1 and email is not null and email<>'' and email not like '%@example.com'"),
         "by_city": [{**{k: (int(v) if isinstance(v, (int, float)) and k != "city" else v) for k, v in r.items()},
@@ -202,19 +222,11 @@ def _deliver(bid: str, b: Dict, want_push: bool, want_mail: bool) -> None:
             else:
                 detail["onesignal"] = "not configured (ONESIGNAL_APP_ID / ONESIGNAL_REST_API_KEY missing on the API)"
                 diag.log.error("alert %s: push skipped: ONESIGNAL_APP_ID / ONESIGNAL_REST_API_KEY missing on the API -> add both on Railway", bid)
-            if fcm_configured():
-                where = "and city_id=?" if b["city_id"] else ""
-                us = db.q(f"select id from users where active=1 and alerts_on=1 {where}", (b["city_id"],) if b["city_id"] else ())
-                toks = [t["token"] for u in us for t in db.q("select token from push_tokens where user_id=?", (u["id"],))]
-                if toks:
-                    r = fcm_send(toks, b["title"], b["body"], "/inbox", "high" if b["severity"] == "danger" else "normal")
-                    detail["firebase"] = r
-                    pushed += int(r.get("sent", 0))
         if want_mail:
             kind = _mail_kind()
             if not kind:
-                diag.log.error("alert %s: e-mail skipped: no mail provider -> set BREVO_API_KEY + BREVO_FROM on Railway", bid)
-                detail["email"] = "no mail provider: set BREVO_API_KEY on Railway (works on every plan)"
+                diag.log.error("alert %s: e-mail skipped: no mail provider -> set RESEND_API_KEY + RESEND_FROM (or BREVO_API_KEY + BREVO_FROM) on Railway", bid)
+                detail["email"] = "no mail provider: set RESEND_API_KEY + RESEND_FROM (your verified domain) or BREVO_API_KEY + BREVO_FROM on Railway"
             else:
                 where = "and city_id=?" if b["city_id"] else ""
                 us = db.q("select email from users where active=1 and alerts_on=1 and email is not null and email<>'' and email not like '%@example.com' "
@@ -304,8 +316,8 @@ def device_list(kind: str = "all", city: Optional[str] = None, q: Optional[str] 
     if city:
         where.append("d.city_id=?"); args.append(city)
     if q:
-        where.append("(upper(d.id) like ? or lower(coalesce(u.email,'')) like ? or lower(coalesce(u.name,'')) like ?)")
-        args += [f"{q.strip().upper()}%", f"%{q.strip().lower()}%", f"%{q.strip().lower()}%"]
+        where.append("(upper(d.id) like ? or lower(coalesce(u.email,'')) like ? or lower(coalesce(u.name,'')) like ? or coalesce(d.ip,'') like ?)")
+        args += [f"{q.strip().upper()}%", f"%{q.strip().lower()}%", f"%{q.strip().lower()}%", f"{q.strip()}%"]
     sql = ("select d.*, u.name user_name, u.email user_email, "
            "(select count(*) from custom_cities c where c.owner_id=('g:'||d.id) and c.active=1) guest_places "
            "from devices d left join users u on u.id=d.user_id" + (" where " + " and ".join(where) if where else "") +
@@ -316,7 +328,8 @@ def device_list(kind: str = "all", city: Optional[str] = None, q: Optional[str] 
         out.append({"id": r["id"], "label": "G-" + r["id"][:6].upper(), "city_id": r.get("city_id"), "city": c["name"] if c else None,
                     "installed": bool(r["installed"]), "push_on": bool(r["push_on"]), "lang": r["lang"], "device": _device_kind(r.get("ua") or ""),
                     "user_id": r.get("user_id"), "user_name": r.get("user_name"), "user_email": r.get("user_email"),
-                    "converted_at": r.get("converted_at"), "places": r.get("guest_places") or 0, "first_seen": r["created_at"], "last_seen": r["last_seen"]})
+                    "converted_at": r.get("converted_at"), "places": r.get("guest_places") or 0, "ip": r.get("ip") or "", "visits": int(r.get("visits") or 1),
+                    "returning": int(r.get("visits") or 1) > 1, "ua": r.get("ua") or "", "device_id": r["id"], "first_seen": r["created_at"], "last_seen": r["last_seen"]})
     return out
 
 
@@ -335,7 +348,7 @@ def test_channels(actor=Depends(get_actor)):
             out["push"] = {"ok": False, "message": str(e)[:300]}
     kind = mailer.provider()
     if not kind:
-        out["email"] = {"ok": False, "provider": None, "message": "No provider: add BREVO_API_KEY and BREVO_FROM on Railway."}
+        out["email"] = {"ok": False, "provider": None, "message": "No provider: add RESEND_API_KEY + RESEND_FROM (verified domain) or BREVO_API_KEY + BREVO_FROM on Railway."}
     elif not a.get("email"):
         out["email"] = {"ok": False, "provider": kind, "message": "Your account has no e-mail address to send the test to."}
     else:

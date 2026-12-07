@@ -15,7 +15,6 @@ from pydantic import BaseModel, Field
 from app.core.auth import STAFF, get_actor, need
 from app.core.hooks import hooks
 from app.db import database as db
-from app.services.push_fcm import fcm_configured, fcm_send
 from app.services import digital_twin as twin
 from app.services import warning_agent as agents
 
@@ -145,21 +144,18 @@ def deliver(draft_id: str, actor: Optional[Dict], via: str) -> Dict:
                 db.run("insert into deliveries(draft_id,user_id,channel,status,detail,created_at) values(?,?,?,?,?,?)",
                        (draft_id, u["id"], "email", "simulated", "no mail provider configured (RESEND_API_KEY or SMTP_HOST) or demo address: not sent for real", db.now()))
                 counts["email_simulated"] += 1
-        # push (Firebase Cloud Messaging): only to users who registered a device
-        for u in users:
-            toks = [r["token"] for r in db.q("select token from push_tokens where user_id=?", (u["id"],))]
-            if not toks:
-                continue
-            if not fcm_configured():
-                db.run("insert into deliveries(draft_id,user_id,channel,status,detail,created_at) values(?,?,?,?,?,?)", (draft_id, u["id"], "push", "simulated", "FIREBASE_* not set on the API", db.now()))
-                counts["push_simulated"] = counts.get("push_simulated", 0) + 1
-                continue
-            body_txt = d["body_ur"] if u["lang"] == "ur" else d["body_en"]
-            title_txt = d["title_ur"] if u["lang"] == "ur" else d["title_en"]
-            r = fcm_send(toks, title_txt, body_txt, "/inbox", d["severity"])
-            ok = r.get("sent", 0) > 0
-            db.run("insert into deliveries(draft_id,user_id,channel,status,detail,created_at) values(?,?,?,?,?,?)", (draft_id, u["id"], "push", "sent" if ok else "failed", json.dumps(r), db.now()))
-            counts["push" if ok else "push_failed"] = counts.get("push" if ok else "push_failed", 0) + 1
+        # push (OneSignal): one message to every subscribed device tagged with this city, guests included
+        try:
+            from app.routers import broadcast as bc
+            if bc._push_ready():
+                pr = bc._onesignal({"title": f"{d['title_en']} | {d['title_ur']}", "body": d["body_en"], "city_id": d.get("city_id"), "severity": d["severity"]}, os.environ.get("SITE_URL", ""))
+                counts["push"] = int(pr.get("recipients") or 0)
+                if not pr.get("ok") or not pr.get("recipients"):
+                    counts["push_failed"] = 1
+            else:
+                counts["push_simulated"] = 1
+        except Exception:                                                                    # noqa: BLE001
+            counts["push_failed"] = 1
         sent_at = db.now()
         db.run("update alert_drafts set status='sent', sent_at=? where id=?", (sent_at, draft_id))
         db.log(actor, "alert_sent", "alert_draft", draft_id, {"via": via, "seconds": round(time.time() - t0, 3), **counts})

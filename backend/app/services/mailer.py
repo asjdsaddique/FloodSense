@@ -33,23 +33,37 @@ def provider() -> Optional[str]:
     return None
 
 
+UA = "FloodSense/1.0 (+https://flood-sense-sigma.vercel.app)"   # mail APIs sit behind Cloudflare, which answers 403 to the default "Python-urllib" agent
+
+
 def _http(req: urllib.request.Request, name: str) -> Tuple[bool, str]:
+    req.add_header("User-Agent", UA)
     try:
         urllib.request.urlopen(req, timeout=12).read()
         return True, f"{name} ok"
     except urllib.error.HTTPError as e:
+        raw = ""
         body = ""
         try:
-            j = json.loads(e.read().decode("utf8", "ignore"))
-            body = str(j.get("message") or j.get("error") or j)[:180]
+            raw = e.read().decode("utf8", "ignore").strip()
+            j = json.loads(raw)
+            body = str(j.get("message") or j.get("error") or j.get("name") or j)[:200]
         except Exception:                                                  # noqa: BLE001
-            pass
+            body = raw[:200]                                               # not JSON (for example a firewall page): show it as it is
         hint = ""
+        if name == "resend" and e.code == 403:
+            hint = (" (Resend refused the send. Check: 1) the domain of RESEND_FROM shows Verified in Resend > Domains, "
+                    "2) RESEND_FROM is exactly like FloodSense Alerts <alerts@your-verified-domain>, "
+                    "3) the API key was created with 'Sending access' for that domain, 4) you are not using onboarding@resend.dev to send to other people)")
+        if name == "resend" and e.code == 401:
+            hint = " (the Resend API key is wrong: create a new key and copy it whole, it starts with re_)"
+        if name == "resend" and e.code == 429:
+            hint = " (Resend daily limit reached; it is shared with your other site)"
         if name == "brevo" and e.code in (401, 403):
             hint = " (copy the API key again: Brevo > SMTP & API > API Keys; it starts with xkeysib-)"
         if name == "brevo" and e.code == 400 and "sender" in body.lower():
             hint = " (verify the sender address in Brevo > Senders and use exactly that address in BREVO_FROM)"
-        return False, f"{name} HTTP {e.code}: {body}{hint}"
+        return False, f"{name} HTTP {e.code}: {body or 'empty reply'}{hint}"
     except Exception as e:                                                 # noqa: BLE001
         return False, f"{name} error: {type(e).__name__}: {e}"
 

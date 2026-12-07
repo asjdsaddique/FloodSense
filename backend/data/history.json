@@ -229,5 +229,38 @@
    "InadequatePlanning": 7.0,
    "PoliticalFactors": 6.0
   }
+ },
+ {
+  "id": "20261204230541135868",
+  "time": "2026-12-04T23:05:41.135936+00:00",
+  "user_id": "u-ea16cf237b",
+  "city_id": null,
+  "city": "T",
+  "monsoon_level": "Medium",
+  "probability": 0.6299955348682212,
+  "level": "High",
+  "color": "#f97316",
+  "factors": {
+   "MonsoonIntensity": 7.0,
+   "ClimateChange": 7.0,
+   "CoastalVulnerability": 3.0,
+   "Landslides": 2.0,
+   "TopographyDrainage": 7.0,
+   "RiverManagement": 7.0,
+   "Siltation": 8.0,
+   "Watersheds": 6.0,
+   "WetlandLoss": 6.0,
+   "DamsQuality": 6.0,
+   "Deforestation": 5.0,
+   "Urbanization": 6.0,
+   "AgriculturalPractices": 7.0,
+   "Encroachments": 8.0,
+   "PopulationScore": 7.0,
+   "DrainageSystems": 7.0,
+   "DeterioratingInfrastructure": 7.0,
+   "IneffectiveDisasterPreparedness": 7.0,
+   "InadequatePlanning": 7.0,
+   "PoliticalFactors": 6.0
+  }
  }
 ]
