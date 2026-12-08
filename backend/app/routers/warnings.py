@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import time
 import urllib.request
@@ -32,55 +33,95 @@ def _scenario_rise(p: float) -> float:
     return max(0.0, (p - 0.45) * 35.0)
 
 
-@router.post("/api/agents/run")
-def run_agents(body: AgentRunIn, actor=Depends(get_actor)):
-    a = need(actor, *STAFF)
+def _run_iter(body: AgentRunIn, a: Dict):
+    """Runs the agent team city by city and yields one event per step, so the screen can show results as they are made:
+    start -> (working, trace*, result) for every city -> done. The normal endpoint just collects the same events."""
+    yield {"type": "stage", "text": "Data in: reading the flood risk of every city"}
     ranked = hooks["rank_all"]()
     if body.city_ids:
         ranked = [r for r in ranked if r["id"] in body.city_ids]
     min_level = body.min_level or db.get_setting("agent_min_level")
     use_llm = bool(db.get_setting("use_llm_wording"))
+    engine = "langgraph" if agents.HAVE_LANGGRAPH else "sequential"
+    t_all = time.time()
+    yield {"type": "start", "engine": engine, "min_level": min_level, "total": len(ranked)}
     out = []
-    for r in ranked:
-        risk = {"probability": r["probability"], "level": r["level"]}
-        if body.force_level:
-            risk = {"probability": {"Moderate": 0.5, "High": 0.6, "Severe": 0.7}[body.force_level], "level": body.force_level}
-        live = None
-        if body.use_live:
-            lv = hooks["live"](r["lat"], r["lon"], r["name"])
-            ws = [w["rain_mm"] for w in (lv.get("weather") or []) if w.get("rain_mm") is not None]
-            if ws:
-                live = {"rain_mm_24h": max(ws[-8:-5] or [0])}
-        impact_h = None
-        if r["id"] == "sukkur":
-            sim = twin.simulate(_scenario_rise(risk["probability"]), 0.4)
-            imp = twin.impact_at(sim, r["lat"], r["lon"] - 0.02)
-            impact_h = imp.get("arrival_h")
-        st = agents.run_agents({"id": r["id"], "name": r["name"]}, risk, live, impact_h, min_level, use_llm)
-        for step in st.get("trace", []):
-            db.log({"name": f"agent:{step['agent']}", "role": "agent"}, step["action"], "city", r["id"], step["detail"])
-        if not st.get("warranted"):
-            out.append({"city": r["name"], "result": "no_alert", "severity": st.get("severity")})
-            continue
-        if not st.get("passed"):
-            out.append({"city": r["name"], "result": "failed_verification", "checks": st.get("checks")})
-            continue
-        d = st["draft"]
-        dup = db.one("select id from alert_drafts where city_id=? and severity=? and status in ('pending','approved','sent') and (expires_at is null or expires_at > ?)",
-                     (d["city_id"], d["severity"], db.now()))
-        if dup:
-            out.append({"city": r["name"], "result": "duplicate_skipped", "draft_id": dup["id"]})
-            continue
-        did = "d-" + hashlib.sha1(f"{d['city_id']}{time.time()}".encode()).hexdigest()[:10]
-        db.run("insert into alert_drafts(id,city_id,city_name,severity,probability,title_en,title_ur,body_en,body_ur,status,wording,agent_trace,checks,created_at)"
-               " values(?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)",
-               (did, d["city_id"], d["city_name"], d["severity"], d["probability"], d["title_en"], d["title_ur"], d["body_en"], d["body_ur"],
-                d["wording"], json.dumps(st["trace"], ensure_ascii=False), json.dumps(st["checks"], ensure_ascii=False), db.now()))
-        db.log({"name": "agent:Planner", "role": "agent"}, "draft_created", "alert_draft", did, {"city": d["city_name"], "severity": d["severity"], "triggered_by": a["name"]})
-        db.mirror("alert_drafts", {"id": did, "city_id": d["city_id"], "city_name": d["city_name"], "severity": d["severity"], "status": "pending",
-                                    "title_en": d["title_en"], "title_ur": d["title_ur"], "body_en": d["body_en"], "body_ur": d["body_ur"]}, True)
-        out.append({"city": r["name"], "result": "draft_pending", "draft_id": did, "severity": d["severity"]})
-    return {"engine": "langgraph" if agents.HAVE_LANGGRAPH else "sequential", "min_level": min_level, "results": out}
+    for i, r in enumerate(ranked):
+        t0 = time.time()
+        yield {"type": "working", "city": r["name"], "index": i, "total": len(ranked)}
+        res = _run_city(r, body, a, min_level, use_llm)
+        trace = res.pop("_trace", [])
+        for step in trace:
+            yield {"type": "trace", "city": r["name"], "agent": step["agent"], "action": step["action"], "detail": step["detail"]}
+        res["ms"] = int((time.time() - t0) * 1000)
+        out.append(res)
+        yield {"type": "result", "index": i, "total": len(ranked), "result": res}
+    yield {"type": "done", "engine": engine, "min_level": min_level, "results": out, "ms": int((time.time() - t_all) * 1000)}
+
+
+def _run_city(r: Dict, body: AgentRunIn, a: Dict, min_level: str, use_llm: bool) -> Dict:
+    risk = {"probability": r["probability"], "level": r["level"]}
+    if body.force_level:
+        risk = {"probability": {"Moderate": 0.5, "High": 0.6, "Severe": 0.7}[body.force_level], "level": body.force_level}
+    live = None
+    if body.use_live:
+        lv = hooks["live"](r["lat"], r["lon"], r["name"])
+        ws = [w["rain_mm"] for w in (lv.get("weather") or []) if w.get("rain_mm") is not None]
+        if ws:
+            live = {"rain_mm_24h": max(ws[-8:-5] or [0])}
+    impact_h = None
+    if r["id"] == "sukkur":
+        sim = twin.simulate(_scenario_rise(risk["probability"]), 0.4)
+        imp = twin.impact_at(sim, r["lat"], r["lon"] - 0.02)
+        impact_h = imp.get("arrival_h")
+    st = agents.run_agents({"id": r["id"], "name": r["name"]}, risk, live, impact_h, min_level, use_llm)
+    trace = st.get("trace", [])
+    for step in trace:
+        db.log({"name": f"agent:{step['agent']}", "role": "agent"}, step["action"], "city", r["id"], step["detail"])
+    if not st.get("warranted"):
+        return {"city": r["name"], "result": "no_alert", "severity": st.get("severity"), "probability": risk["probability"], "_trace": trace}
+    if not st.get("passed"):
+        return {"city": r["name"], "result": "failed_verification", "checks": st.get("checks"), "_trace": trace}
+    d = st["draft"]
+    dup = db.one("select id from alert_drafts where city_id=? and severity=? and status in ('pending','approved','sent') and (expires_at is null or expires_at > ?)",
+                 (d["city_id"], d["severity"], db.now()))
+    if dup:
+        return {"city": r["name"], "result": "duplicate_skipped", "draft_id": dup["id"], "severity": d["severity"], "probability": risk["probability"], "_trace": trace}
+    did = "d-" + hashlib.sha1(f"{d['city_id']}{time.time()}".encode()).hexdigest()[:10]
+    db.run("insert into alert_drafts(id,city_id,city_name,severity,probability,title_en,title_ur,body_en,body_ur,status,wording,agent_trace,checks,created_at)"
+           " values(?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)",
+           (did, d["city_id"], d["city_name"], d["severity"], d["probability"], d["title_en"], d["title_ur"], d["body_en"], d["body_ur"],
+            d["wording"], json.dumps(st["trace"], ensure_ascii=False), json.dumps(st["checks"], ensure_ascii=False), db.now()))
+    db.log({"name": "agent:Planner", "role": "agent"}, "draft_created", "alert_draft", did, {"city": d["city_name"], "severity": d["severity"], "triggered_by": a["name"]})
+    db.mirror("alert_drafts", {"id": did, "city_id": d["city_id"], "city_name": d["city_name"], "severity": d["severity"], "status": "pending",
+                               "title_en": d["title_en"], "title_ur": d["title_ur"], "body_en": d["body_en"], "body_ur": d["body_ur"]}, True)
+    return {"city": r["name"], "result": "draft_pending", "draft_id": did, "severity": d["severity"], "probability": risk["probability"], "_trace": trace}
+
+
+@router.post("/api/agents/run")
+def run_agents(body: AgentRunIn, actor=Depends(get_actor)):
+    a = need(actor, *STAFF)
+    final: Dict = {}
+    for ev in _run_iter(body, a):
+        if ev["type"] == "done":
+            final = ev
+    return {"engine": final.get("engine"), "min_level": final.get("min_level"), "results": final.get("results", [])}
+
+
+@router.post("/api/agents/run/stream")
+def run_agents_stream(body: AgentRunIn, actor=Depends(get_actor)):
+    """Same as /api/agents/run, but answers one JSON line per step as soon as it is ready (newline-delimited JSON)."""
+    from fastapi.responses import StreamingResponse
+    a = need(actor, *STAFF)
+
+    def gen():
+        try:
+            for ev in _run_iter(body, a):
+                yield json.dumps(ev, ensure_ascii=False, default=str) + "\n"
+        except Exception as e:                                            # noqa: BLE001
+            logging.getLogger("floodsense").exception("agent stream failed")
+            yield json.dumps({"type": "error", "message": f"{type(e).__name__}: {e}"}) + "\n"
+    return StreamingResponse(gen(), media_type="application/x-ndjson", headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
 
 
 def _draft_out(d: Dict) -> Dict:
