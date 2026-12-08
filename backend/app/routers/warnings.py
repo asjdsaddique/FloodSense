@@ -142,15 +142,16 @@ def deliver(draft_id: str, actor: Optional[Dict], via: str) -> Dict:
                 counts["email" if ok else "email_simulated"] += 1
             else:
                 db.run("insert into deliveries(draft_id,user_id,channel,status,detail,created_at) values(?,?,?,?,?,?)",
-                       (draft_id, u["id"], "email", "simulated", "no mail provider configured (RESEND_API_KEY or SMTP_HOST) or demo address: not sent for real", db.now()))
+                       (draft_id, u["id"], "email", "simulated", "no mail provider configured (RESEND_API_KEY + RESEND_FROM) or demo address: not sent for real", db.now()))
                 counts["email_simulated"] += 1
         # push (OneSignal): one message to every subscribed device tagged with this city, guests included
         try:
             from app.routers import broadcast as bc
             if bc._push_ready():
                 pr = bc._onesignal({"title": f"{d['title_en']} | {d['title_ur']}", "body": d["body_en"], "city_id": d.get("city_id"), "severity": d["severity"]}, os.environ.get("SITE_URL", ""))
-                counts["push"] = int(pr.get("recipients") or 0)
-                if not pr.get("ok") or not pr.get("recipients"):
+                counts["push"] = int(pr.get("recipients") or 0)      # OneSignal does not give the count when it accepts a message
+                counts["push_accepted"] = 1 if pr.get("ok") else 0
+                if not pr.get("ok"):
                     counts["push_failed"] = 1
             else:
                 counts["push_simulated"] = 1
@@ -168,15 +169,16 @@ def deliver(draft_id: str, actor: Optional[Dict], via: str) -> Dict:
 
 
 def _mailer() -> Optional[str]:
-    """Brevo API (free, no domain, works on every Railway plan), Resend (needs a domain) or SMTP (Railway Pro only)."""
+    """Resend is the only e-mail provider."""
     from app.services import mailer
     return mailer.provider()
 
 
 def _send_mail(kind: str, to: str, d: Dict) -> tuple:
     from app.services import mailer
-    html = f"<p>{d['body_en']}</p><p dir='rtl' style='font-size:18px'>{d['body_ur']}</p><p style='color:#64748b;font-size:12px'>Approved by a District Officer. Official NDMA/PMD warnings take priority.</p>"
-    return mailer.send(to, f"{d['title_en']} | {d['title_ur']}", f"{d['body_en']}\n\n{d['body_ur']}", html)
+    return mailer.send_alert(to, f"[{str(d.get('severity') or 'warning').upper()}] {d['title_en']}", d["title_en"], d["body_en"], d.get("severity") or "warning",
+                             d.get("city_name"), d.get("approved_at") or d.get("created_at"), d.get("title_ur"), d.get("body_ur"),
+                             (d.get("probability") or 0) * (100 if (d.get("probability") or 0) <= 1 else 1) or None)
 
 
 class MailTestIn(BaseModel):
@@ -188,11 +190,11 @@ def email_test(body: MailTestIn, actor=Depends(get_actor)):
     a = need(actor, "officer", "admin")
     kind = _mailer()
     if not kind:
-        raise HTTPException(503, "No mail provider configured on the API. Set BREVO_API_KEY (free, works on Railway Free/Hobby).")
+        raise HTTPException(503, "No mail provider configured on the API. Set RESEND_API_KEY and RESEND_FROM on Railway.")
     to = body.to or a.get("email")
     if not to:
         raise HTTPException(422, "No recipient: give an address or sign in with an account that has an e-mail.")
-    ok, why = _send_mail(kind, to, {"title_en": "FloodSense test e-mail", "title_ur": "فلڈ سینس ٹیسٹ ای میل", "body_en": "E-mail alerts are working.", "body_ur": "ای میل الرٹس کام کر رہے ہیں۔"})
+    ok, why = _send_mail(kind, to, {"title_en": "FloodSense test e-mail", "title_ur": "فلڈ سینس ٹیسٹ ای میل", "body_en": "E-mail alerts are working.", "body_ur": "ای میل الرٹس کام کر رہے ہیں۔", "severity": "info"})
     if not ok:
         raise HTTPException(502, why)
     return {"ok": True, "provider": kind, "to": to}
@@ -253,6 +255,22 @@ def send_direct(draft_id: str, actor=Depends(get_actor)):
     return res
 
 
+@router.post("/api/alerts/clear-all")
+def clear_all(actor=Depends(get_actor)):
+    """Demo reset: make every existing alert disappear (drafts waiting, approved banners, admin broadcasts) so the agents can find them
+    again live. Nothing is deleted: rows are marked cleared and the action is written to the audit log."""
+    a = need(actor, "officer", "admin")
+    t = db.now()
+    pend = db.one("select count(*) n from alert_drafts where status='pending'")["n"]
+    live = db.one("select count(*) n from alert_drafts where status in ('approved','sent') and (expires_at is null or expires_at>?) and coalesce(reject_reason,'')<>'cleared-for-demo'", (t,))["n"]
+    bc = db.one("select count(*) n from broadcasts where cleared=0")["n"]
+    db.run("update alert_drafts set status='rejected', reviewed_by=?, reviewed_at=?, reject_reason='cleared-for-demo' where status='pending'", (a["name"], t))
+    db.run("update alert_drafts set expires_at=?, reject_reason='cleared-for-demo' where status in ('approved','sent') and coalesce(reject_reason,'')<>'cleared-for-demo'", (t,))
+    db.run("update broadcasts set cleared=1, expires_at=? where cleared=0", (t,))
+    db.log(a, "alerts_cleared_for_demo", "alert_draft", "*", {"pending": pend, "live": live, "broadcasts": bc})
+    return {"ok": True, "pending_cleared": pend, "live_cleared": live, "broadcasts_cleared": bc}
+
+
 @router.get("/api/alerts/banners")
 def banners():
     rows = db.q("select id,city_id,city_name,severity,probability,title_en,title_ur,body_en,body_ur,approved_at,expires_at from alert_drafts "
@@ -264,7 +282,7 @@ def banners():
 def inbox(actor=Depends(get_actor)):
     a = need(actor)
     return db.q("select d.id,d.draft_id,d.detail as body,d.created_at,d.read_at,a.title_en,a.title_ur,a.severity,a.city_name from deliveries d "
-                "join alert_drafts a on a.id=d.draft_id where d.user_id=? and d.channel='in_app' order by d.created_at desc limit 50", (a["id"],))
+                "join alert_drafts a on a.id=d.draft_id where d.user_id=? and d.channel='in_app' and coalesce(a.reject_reason,'')<>'cleared-for-demo' order by d.created_at desc limit 50", (a["id"],))
 
 
 @router.post("/api/alerts/inbox/read")

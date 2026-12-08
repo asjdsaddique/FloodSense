@@ -76,13 +76,9 @@ def problems() -> List[Dict[str, str]]:
     from app.services import mailer
     kind = mailer.provider()
     if not kind:
-        out.append(_p("warn", "email", "No e-mail provider: e-mail alerts are off.", "Railway > Variables: BREVO_API_KEY + BREVO_FROM (free, no domain)."))
-    elif kind == "smtp" and rail:
-        out.append(_p("error", "email", "SMTP is blocked by Railway on Free/Trial/Hobby plans: e-mail will fail with timeouts.", "Use BREVO_API_KEY + BREVO_FROM (HTTPS) instead and remove SMTP_*."))
-    elif kind == "brevo" and not _v("BREVO_FROM"):
-        out.append(_p("error", "email", "BREVO_FROM is missing: Brevo refuses mail without a verified sender.", "BREVO_FROM = FloodSense Alerts <address you verified in Brevo > Senders>."))
-    elif kind == "resend" and not _v("RESEND_FROM"):
-        out.append(_p("warn", "email", "RESEND_FROM is missing: Resend only delivers to your own sign-up address without a verified domain.", "Verify a domain in Resend or use Brevo."))
+        out.append(_p("warn", "email", "No e-mail provider: e-mail alerts are off.", "Railway > Variables: RESEND_API_KEY + RESEND_FROM (your verified domain)."))
+    elif not _v("RESEND_FROM"):
+        out.append(_p("warn", "email", "RESEND_FROM is missing: Resend only delivers to your own sign-up address without a verified domain.", "RESEND_FROM = FloodSense Alerts <alerts@your-verified-domain>."))
     # Photo model: the cloud must NOT load PyTorch on a small plan; the model runs on the owner's laptop (local_model_server.py)
     off = os.environ.get("IMAGE_ENABLED", "1").strip().lower() in ("0", "false", "no", "off")
     if rail and (os.environ.get("RAILWAY_DOCKERFILE_PATH") or _v("FLOOD_MODEL_URL")) and not off:

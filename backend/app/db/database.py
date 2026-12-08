@@ -100,7 +100,10 @@ create index if not exists devices_city on devices(city_id);
 create table if not exists broadcasts(
   id text primary key, city_id text, city_name text, severity text not null, title text not null, body text not null,
   sound text not null default 'siren', by_user text, push_sent integer not null default 0, email_sent integer not null default 0,
-  inapp integer not null default 0, detail text, created_at text not null, expires_at text);
+  inapp integer not null default 0, detail text, created_at text not null, expires_at text,
+  seen integer not null default 0, cleared integer not null default 0, os_id text);
+create table if not exists broadcast_seen(
+  broadcast_id text not null, device_id text not null, seen_at text not null, primary key (broadcast_id, device_id));
 create table if not exists iot_readings(id integer primary key autoincrement, device_id text not null, value real not null, ts text not null);
 create index if not exists iot_readings_dev_ts on iot_readings(device_id, ts);
 create table if not exists custom_cities(
@@ -216,6 +219,9 @@ def _connect_pg():
     c.execute("alter table devices add column if not exists converted_at text")
     c.execute("alter table devices add column if not exists ip text")
     c.execute("alter table devices add column if not exists visits integer not null default 1")
+    c.execute("alter table broadcasts add column if not exists seen integer not null default 0")
+    c.execute("alter table broadcasts add column if not exists cleared integer not null default 0")
+    c.execute("alter table broadcasts add column if not exists os_id text")
     c.execute("alter table users add column if not exists pw_hash text")
     for col in ("pw_salt", "phone", "avatar", "area_note"):
         c.execute(f"alter table users add column if not exists {col} text")
@@ -242,6 +248,10 @@ def _connect_sqlite() -> sqlite3.Connection:
     for col, ddl in (("converted_at", "text"), ("ip", "text"), ("visits", "integer not null default 1")):
         if col not in dcols:
             c.execute(f"alter table devices add column {col} {ddl}")
+    bcols = {r[1] for r in c.execute("pragma table_info(broadcasts)")}
+    for col, ddl in (("seen", "integer not null default 0"), ("cleared", "integer not null default 0"), ("os_id", "text")):
+        if col not in bcols:
+            c.execute(f"alter table broadcasts add column {col} {ddl}")
     scols = {r[1] for r in c.execute("pragma table_info(sessions)")}
     for col in ("ua", "last_seen"):
         if col not in scols:

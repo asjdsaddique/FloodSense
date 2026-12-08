@@ -63,9 +63,7 @@ def data_sources():
         {"name": "Open-Meteo Geocoding", "kind": "data", "key": "none (free)", "on": True, "use": "search any place"},
         {"name": "OpenStreetMap map tiles", "kind": "map", "key": "none (free)", "on": True, "use": "all maps"},
         {"name": "Supabase (database backup / storage)", "kind": "storage", "key": "SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY", "on": ok("SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"), "use": "backup of accounts and alerts"},
-        {"name": "Brevo e-mail (HTTPS API)", "kind": "alerts", "key": "BREVO_API_KEY + BREVO_FROM", "on": ok("BREVO_API_KEY"), "use": "e-mail alerts, no domain, works on every Railway plan"},
-        {"name": "Resend e-mail", "kind": "alerts", "key": "RESEND_API_KEY", "on": ok("RESEND_API_KEY"), "use": "e-mail alerts"},
-        {"name": "SMTP e-mail (Brevo / Gmail)", "kind": "alerts", "key": "SMTP_HOST + SMTP_USER + SMTP_PASS", "on": ok("SMTP_HOST", "SMTP_USER", "SMTP_PASS"), "use": "free e-mail alerts"},
+        {"name": "Resend e-mail", "kind": "alerts", "key": "RESEND_API_KEY + RESEND_FROM", "on": ok("RESEND_API_KEY", "RESEND_FROM"), "use": "e-mail alerts"},
         {"name": "Anthropic Claude (optional AI text)", "kind": "ai", "key": "ANTHROPIC_API_KEY", "on": ok("ANTHROPIC_API_KEY"), "use": "warning drafts"},
     ]
     return {"items": items}

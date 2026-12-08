@@ -125,7 +125,12 @@ def google_login(body: GoogleIn, request: Request):
     _throttle("google:" + _ip(request), limit=20)
     au = _supabase_identity(body.access_token)
     email = (au.get("email") or "").strip().lower()
-    meta = au.get("user_metadata") or {}
+    meta = dict(au.get("user_metadata") or {})
+    for ident in au.get("identities") or []:                              # the picture can also sit in the Google identity record
+        idd = ident.get("identity_data") or {}
+        meta.setdefault("avatar_url", idd.get("avatar_url") or idd.get("picture"))
+    if not (meta.get("avatar_url") or meta.get("picture")):
+        logging.getLogger("floodsense").info("google sign-in for %s: Google sent no profile picture", email.split("@")[-1])
     if not email or not EMAIL_RE.match(email) or not (au.get("email_confirmed_at") or au.get("confirmed_at") or meta.get("email_verified")):
         raise HTTPException(401, "Your Google account has no verified e-mail address.")
     u = db.one("select * from users where lower(email)=?", (email,))
