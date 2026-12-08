@@ -16,15 +16,24 @@ from app.services.geo import haversine_m
 router = APIRouter()
 
 # =============================================================================== F4: shelters + Home-Watch
-def public_shelters() -> List[Dict]:
-    rows = db.q("select id,name,lat,lon,capacity,occupancy,food_ok,water_ok,medical,women_children,accessible,livestock,condition,verified,verified_at,contact,note,updated_at from shelters order by name")
+def public_shelters(staff: bool = False) -> List[Dict]:
+    """Shelters added by an officer or admin are verified at once, and only verified shelters are shown to the public.
+    Places held for approved requests count as occupied until the family arrives or the hold ends."""
+    from app.routers.shelter_requests import held_by_shelter
+    rows = db.q("select id,name,lat,lon,capacity,occupancy,food_ok,water_ok,medical,women_children,accessible,livestock,condition,verified,verified_at,contact,note,updated_at from shelters "
+                + ("" if staff else "where verified=1 ") + "order by name")
+    held = held_by_shelter()
+    for r in rows:
+        r["held"] = held.get(r["id"], 0)
+        r["occupancy"] = min(r["capacity"], r["occupancy"] + r["held"])
     return rows
 
 
 @router.get("/api/shelters")
 def shelters(actor=Depends(get_actor)):
-    rows = public_shelters()
-    if actor and actor["role"] in ("officer", "admin"):
+    staff = bool(actor and actor["role"] in ("officer", "admin"))
+    rows = public_shelters(staff)
+    if staff:
         tok = {r["id"]: r["token"] for r in db.q("select id,token from shelters")}
         for r in rows:
             r["token"] = tok[r["id"]]
@@ -59,9 +68,11 @@ def create_shelter(body: ShelterIn, actor=Depends(get_actor)):
     a = need(actor, "officer", "admin")
     import secrets
     sid = "sh-" + secrets.token_hex(3)
-    db.run("insert into shelters(id,name,lat,lon,capacity,food_ok,water_ok,medical,women_children,accessible,livestock,contact,note,token,updated_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    if not (23.0 <= body.lat <= 37.5 and 60.0 <= body.lon <= 77.5):
+        raise HTTPException(422, "That point is outside Pakistan. Click the map to choose the shelter's place again.")
+    db.run("insert into shelters(id,name,lat,lon,capacity,food_ok,water_ok,medical,women_children,accessible,livestock,contact,note,token,updated_at,verified,verified_by,verified_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
            (sid, body.name, body.lat, body.lon, body.capacity, int(body.food_ok), int(body.water_ok), int(body.medical), int(body.women_children), int(body.accessible),
-            int(body.livestock), body.contact, body.note, secrets.token_urlsafe(9), db.now()))
+            int(body.livestock), body.contact, body.note, secrets.token_urlsafe(9), db.now(), a["name"], db.now()))
     db.log(a, "shelter_created", "shelter", sid, {"name": body.name})
     return {"id": sid}
 
@@ -121,6 +132,7 @@ def checkin(token: str, body: CheckinIn, actor=Depends(get_actor)):
     occ = s["occupancy"] + body.people
     cond = "full" if occ >= s["capacity"] else ("limited" if occ >= 0.8 * s["capacity"] and s["condition"] == "open" else s["condition"])
     db.run("update shelters set occupancy=?, condition=?, updated_at=? where id=?", (occ, cond, db.now(), s["id"]))
+    db.run("update shelter_requests set status='arrived', decided_at=? where shelter_id=? and user_id=? and status='approved'", (db.now(), s["id"], a["id"]))   # the held places are now really occupied
     db.log(a, "shelter_checkin", "shelter", s["id"], {"people": body.people, "occupancy": occ})
     return {"ok": True, "shelter": s["name"], "occupancy": occ, "capacity": s["capacity"], "condition": cond}
 

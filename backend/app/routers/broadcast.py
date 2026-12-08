@@ -211,6 +211,22 @@ def _onesignal(b: Dict, site: str) -> Dict:
         return {"ok": False, "recipients": 0, "errors": str(e)[:300]}
 
 
+def push_to_device(device_id: str, title: str, body: str, url: Optional[str] = None) -> Dict:
+    """One push to one browser or phone. The device tags itself with its anonymous id when push is turned on (see PushInit)."""
+    app_id = _clean(os.environ.get("ONESIGNAL_APP_ID", ""))
+    if not _push_ready():
+        return {"ok": False, "errors": "push is not set up on the API (ONESIGNAL_APP_ID / ONESIGNAL_REST_API_KEY)"}
+    payload = {"app_id": app_id, "target_channel": "push", "headings": {"en": title}, "contents": {"en": body}, "priority": 10, "ttl": 86400,
+               "filters": [{"field": "tag", "key": "device", "relation": "=", "value": device_id}]}
+    if url:
+        payload["url"] = url
+    try:
+        j = _os_request("https://api.onesignal.com/notifications?c=push", payload)
+        return {"ok": bool(j.get("id")), "errors": None if j.get("id") else "this phone has push turned off or never turned it on"}
+    except Exception as e:                                                # noqa: BLE001
+        return {"ok": False, "errors": str(e)[:200]}
+
+
 def _os_outcome(os_id: str) -> Dict:
     """Asks OneSignal how many devices a message really reached (successful / failed / still sending)."""
     app_id = _clean(os.environ.get("ONESIGNAL_APP_ID", ""))

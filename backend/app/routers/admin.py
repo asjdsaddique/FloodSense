@@ -16,7 +16,9 @@ router = APIRouter()
 @router.get("/api/admin/users")
 def admin_users(actor=Depends(get_actor)):
     need(actor, "admin", "officer")
-    return [row_user(u) | {"created_at": u["created_at"]} for u in db.q("select * from users order by case role when 'admin' then 1 when 'officer' then 2 when 'analyst' then 3 when 'volunteer' then 4 else 5 end, name")]
+    last = {r["user_id"]: r["t"] for r in db.q("select user_id, max(created_at) t from sessions group by user_id")}
+    return [row_user(u) | {"created_at": u["created_at"], "last_login": last.get(u["id"]), "login_via": "Password" if u.get("pw_hash") else "Google"}
+            for u in db.q("select * from users order by case role when 'admin' then 1 when 'officer' then 2 when 'analyst' then 3 when 'volunteer' then 4 else 5 end, name")]
 
 
 class UserPatch(BaseModel):
@@ -71,7 +73,7 @@ def admin_summary(actor=Depends(get_actor)):
     c = lambda sql: db.one(sql)["n"]
     return {"users": c("select count(*) n from users"), "by_role": db.q("select role, count(*) n from users group by role"),
             "pending_drafts": c("select count(*) n from alert_drafts where status='pending'"), "sent_alerts": c("select count(*) n from alert_drafts where status='sent'"),
-            "rejected_drafts": c("select count(*) n from alert_drafts where status='rejected'"), "shelters": c("select count(*) n from shelters"),
+            "rejected_drafts": c("select count(*) n from alert_drafts where status='rejected' and coalesce(reject_reason,'')<>'cleared-for-demo'"), "pending_shelter_requests": c("select count(*) n from shelter_requests where status='pending'"), "shelters": c("select count(*) n from shelters"),
             "verified_shelters": c("select count(*) n from shelters where verified=1"), "reports": db.q("select verdict, count(*) n from reports group by verdict"),
             "homes_evacuated": c("select count(*) n from homes where evacuated=1"), "patrols": c("select count(*) n from patrol_checkins where geo_ok=1"),
             "gate_blocked": db.one("select coalesce(sum(blocked),0) n from gate_attempts")["n"],

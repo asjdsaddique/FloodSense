@@ -99,9 +99,12 @@ def _when(iso: Optional[str] = None) -> str:
 
 def alert_email(title: str, body: str, severity: str = "warning", city: Optional[str] = None, when: Optional[str] = None,
                 title_ur: Optional[str] = None, body_ur: Optional[str] = None, chance: Optional[float] = None,
-                link: Optional[str] = None) -> Tuple[str, str]:
+                link: Optional[str] = None, button: str = "Open FloodSense", heading: Optional[str] = None,
+                tips_override: Optional[list] = None) -> Tuple[str, str]:
     """Returns (html, plain_text) for one alert."""
     label, color, soft, tips = _SEV.get((severity or "warning").lower(), _SEV["warning"])
+    label = heading or label
+    tips = tips_override or tips
     e = lambda x: escape(str(x or ""))                                     # noqa: E731
     site = _site()
     url = link or (site + "/inbox" if site else "")
@@ -117,7 +120,7 @@ def alert_email(title: str, body: str, severity: str = "warning", city: Optional
               + f'<div style="font-size:16px;line-height:2">{e(body_ur)}</div></div></td></tr>')
     tips_html = "".join(f'<tr><td style="padding:4px 0;font-size:14px;line-height:1.5;color:#334155"><span style="color:{color};font-weight:700">&#10003;</span>&nbsp; {e(t)}</td></tr>' for t in tips)
     button = (f'<tr><td style="padding:8px 32px 24px"><a href="{e(url)}" style="display:inline-block;background:{color};color:#ffffff;text-decoration:none;font-weight:700;'
-              f'font-size:15px;padding:13px 26px;border-radius:12px">Open FloodSense</a></td></tr>') if url else ""
+              f'font-size:15px;padding:13px 26px;border-radius:12px">{e(button)}</a></td></tr>') if url else ""
     help_ = SUPPORT()
     html = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light only"><title>{e(title)}</title></head>
 <body style="margin:0;padding:0;background:#eef2f7;-webkit-text-size-adjust:100%">
@@ -147,12 +150,13 @@ def alert_email(title: str, body: str, severity: str = "warning", city: Optional
         lines += ["", (title_ur or ""), body_ur]
     lines += ["", "What to do:"] + [f"- {t}" for t in tips]
     if url:
-        lines += ["", f"Open FloodSense: {url}"]
+        lines += ["", f"{button}: {url}"]
     lines += ["", f"Need help? Reply to this e-mail or write to {help_}.", "Official NDMA / PMD warnings take priority over FloodSense alerts."]
     return html, "\n".join(lines)
 
 
 def send_alert(to: str, subject: str, title: str, body: str, severity: str = "warning", city: Optional[str] = None, when: Optional[str] = None,
-               title_ur: Optional[str] = None, body_ur: Optional[str] = None, chance: Optional[float] = None, link: Optional[str] = None) -> Tuple[bool, str]:
-    html, text = alert_email(title, body, severity, city, when, title_ur, body_ur, chance, link)
+               title_ur: Optional[str] = None, body_ur: Optional[str] = None, chance: Optional[float] = None, link: Optional[str] = None,
+               button: str = "Open FloodSense", heading: Optional[str] = None, tips_override: Optional[list] = None) -> Tuple[bool, str]:
+    html, text = alert_email(title, body, severity, city, when, title_ur, body_ur, chance, link, button, heading, tips_override)
     return send(to, subject, text, html, text)

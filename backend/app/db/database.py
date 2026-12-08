@@ -72,6 +72,12 @@ create table if not exists shelter_checkins(
   checked_in_at text not null, checked_out_at text);
 create table if not exists shelter_reports(
   id integer primary key autoincrement, shelter_id text not null references shelters(id), user_id text not null, kind text not null, note text, created_at text not null);
+create table if not exists shelter_requests(
+  id text primary key, shelter_id text not null references shelters(id), device_id text, user_id text, name text not null, phone text not null, email text,
+  people integer not null, needs text, note text, status text not null default 'pending' check (status in ('pending','approved','rejected','arrived','released','cancelled')),
+  places integer not null default 0, decided_by text, decided_at text, reason text, hold_until text, notified text, created_at text not null);
+create index if not exists idx_shreq_status on shelter_requests(status, created_at);
+create index if not exists idx_shreq_device on shelter_requests(device_id);
 create table if not exists homes(
   id text primary key, owner_id text not null, label text not null, area text, lat real not null, lon real not null,
   evacuated integer not null default 0, created_at text not null);
