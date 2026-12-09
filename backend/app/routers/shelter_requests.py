@@ -135,7 +135,7 @@ def my_requests(device_id: Optional[str] = None, actor=Depends(get_actor)):
         parts.append("r.device_id=?"); args.append(device_id)
     if not parts:
         return []
-    rows = db.q("select r.id,r.shelter_id,s.name shelter_name,s.lat,s.lon,s.contact,r.people,r.status,r.places,r.reason,r.hold_until,r.created_at,r.decided_at "
+    rows = db.q("select r.id,r.shelter_id,s.name shelter_name,s.lat,s.lon,s.contact,r.people,r.status,r.places,r.reason,r.hold_until,r.created_at,r.decided_at,r.progress,r.progress_at,r.user_seen,r.decided_by "
                 f"from shelter_requests r join shelters s on s.id=r.shelter_id where ({' or '.join(parts)}) order by r.created_at desc limit 20", tuple(args))
     return rows
 
@@ -147,7 +147,7 @@ def cancel_request(rid: str, device_id: Optional[str] = None, actor=Depends(get_
         raise HTTPException(404, "Request not found")
     if r["status"] not in ("pending", "approved"):
         raise HTTPException(409, "This request is already closed.")
-    db.run("update shelter_requests set status='cancelled', decided_at=? where id=?", (db.now(), rid))
+    db.run("update shelter_requests set status='cancelled', decided_at=?, staff_seen=0 where id=?", (db.now(), rid))
     return {"ok": True}
 
 
@@ -186,7 +186,7 @@ def decide(rid: str, body: DecideIn, actor=Depends(get_actor)):
         if s["condition"] in ("closed", "full") or places > free:
             raise HTTPException(409, f"Only {free} places are free in {s['name']}. Lower the number or reject.")
         hold = _iso(datetime.now(timezone.utc) + timedelta(hours=HOLD_H()))
-    db.run("update shelter_requests set status=?, places=?, decided_by=?, decided_at=?, reason=?, hold_until=? where id=?",
+    db.run("update shelter_requests set status=?, places=?, decided_by=?, decided_at=?, reason=?, hold_until=?, staff_seen=1, user_seen=0, progress=null where id=?",
            ("approved" if body.approve else "rejected", places, a["name"], db.now(), (body.reason or "").strip() or None, hold, rid))
     db.log(a, "shelter_request_approved" if body.approve else "shelter_request_rejected", "shelter_request", rid, {"shelter": s["name"], "places": places, "people": r["people"]})
     threading.Thread(target=_tell, args=(rid,), daemon=True).start()            # e-mail and push without making the officer wait
@@ -209,8 +209,65 @@ def set_status(rid: str, body: StatusIn, actor=Depends(get_actor)):
         occ = min(s["capacity"], s["occupancy"] + r["places"])
         cond = "full" if occ >= s["capacity"] else s["condition"]
         db.run("update shelters set occupancy=?, condition=?, updated_at=? where id=?", (occ, cond, db.now(), s["id"]))
-    db.run("update shelter_requests set status=?, decided_at=? where id=?", (body.status, db.now(), rid))
+    db.run("update shelter_requests set status=?, decided_at=?, user_seen=0, staff_seen=1 where id=?", (body.status, db.now(), rid))
     db.log(a, "shelter_request_" + body.status, "shelter_request", rid, {"places": r["places"]})
+    return {"ok": True}
+
+
+class ProgressIn(BaseModel):
+    progress: str = Field(..., pattern="^(going|reached)$")
+    device_id: Optional[str] = Field(None, max_length=64)
+
+
+@router.post("/api/shelter-requests/{rid}/progress")
+def family_progress(rid: str, body: ProgressIn, actor=Depends(get_actor)):
+    """The family tells the shelter it is on the way or has reached it. Officers see it at once; they confirm arrival."""
+    r = db.one("select * from shelter_requests where id=?", (rid,))
+    if not r or not ((actor and r["user_id"] == actor["id"]) or (body.device_id and r["device_id"] == body.device_id)):
+        raise HTTPException(404, "Request not found")
+    if r["status"] != "approved":
+        raise HTTPException(409, "Only an approved request can be updated.")
+    db.run("update shelter_requests set progress=?, progress_at=?, staff_seen=0 where id=?", (body.progress, db.now(), rid))
+    db.log({"name": r["name"], "role": "citizen"}, "shelter_request_" + body.progress, "shelter_request", rid, {})
+    return {"ok": True}
+
+
+@router.get("/api/shelter-requests/counts")
+def counts(device_id: Optional[str] = None, actor=Depends(get_actor)):
+    """Numbers for the menu badges: what staff must answer, what is new to staff, and what changed for the family."""
+    held_by_shelter()
+    out: Dict = {"staff": None, "mine": {"active": 0, "unseen": 0}}
+    if actor and actor["role"] in ("officer", "admin"):
+        c = lambda w: (db.one(f"select count(*) n from shelter_requests where {w}") or {"n": 0})["n"]       # noqa: E731
+        out["staff"] = {"pending": c("status='pending'"), "unseen": c("staff_seen=0 and status in ('pending','approved','cancelled')"), "going": c("status='approved' and progress is not null")}
+    parts, args = [], []
+    if actor:
+        parts.append("user_id=?"); args.append(actor["id"])
+    if device_id and re.fullmatch(r"[A-Za-z0-9_-]{12,64}", device_id):
+        parts.append("device_id=?"); args.append(device_id)
+    if parts:
+        w = " or ".join(parts)
+        out["mine"] = {"active": (db.one(f"select count(*) n from shelter_requests where ({w}) and status in ('pending','approved')", tuple(args)) or {"n": 0})["n"],
+                       "unseen": (db.one(f"select count(*) n from shelter_requests where ({w}) and user_seen=0", tuple(args)) or {"n": 0})["n"]}
+    return out
+
+
+@router.post("/api/shelter-requests/seen")
+def mine_seen(device_id: Optional[str] = None, actor=Depends(get_actor)):
+    parts, args = [], []
+    if actor:
+        parts.append("user_id=?"); args.append(actor["id"])
+    if device_id and re.fullmatch(r"[A-Za-z0-9_-]{12,64}", device_id):
+        parts.append("device_id=?"); args.append(device_id)
+    if parts:
+        db.run(f"update shelter_requests set user_seen=1 where ({' or '.join(parts)}) and user_seen=0", tuple(args))
+    return {"ok": True}
+
+
+@router.post("/api/admin/shelter-requests/seen")
+def staff_seen(actor=Depends(get_actor)):
+    need(actor, "officer", "admin")
+    db.run("update shelter_requests set staff_seen=1 where staff_seen=0")
     return {"ok": True}
 
 

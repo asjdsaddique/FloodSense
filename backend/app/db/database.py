@@ -1,4 +1,4 @@
-"""Operations datastore: users, sessions, shelters, reports, alerts, sensors, settings.
+"""Operations datastore: users, sessions, shelters, reports, alerts, settings.
 
 PostgreSQL is the real database. Set DATABASE_URL (a Supabase "Session pooler" string, or any PostgreSQL) and the tables
 are created automatically in a private schema called `ops`. When DATABASE_URL is empty the API falls back to a local
@@ -29,7 +29,7 @@ _lock = threading.RLock()
 _conn: Any = None
 WRITES = 0   # bumped on every write; the SQLite backup thread uploads when it changes
 SERIAL_TABLES = ("deliveries", "gate_attempts", "activity_log", "shelter_checkins", "shelter_reports", "patrol_checkins",
-                 "live_calls", "test_runs", "iot_readings")      # tables with an auto-numbered `id`
+                 "live_calls", "test_runs")      # tables with an auto-numbered `id`
 
 if IS_PG:
     import psycopg
@@ -75,7 +75,8 @@ create table if not exists shelter_reports(
 create table if not exists shelter_requests(
   id text primary key, shelter_id text not null references shelters(id), device_id text, user_id text, name text not null, phone text not null, email text,
   people integer not null, needs text, note text, status text not null default 'pending' check (status in ('pending','approved','rejected','arrived','released','cancelled')),
-  places integer not null default 0, decided_by text, decided_at text, reason text, hold_until text, notified text, created_at text not null);
+  places integer not null default 0, decided_by text, decided_at text, reason text, hold_until text, notified text, created_at text not null,
+  staff_seen integer not null default 0, user_seen integer not null default 1, progress text, progress_at text);
 create index if not exists idx_shreq_status on shelter_requests(status, created_at);
 create index if not exists idx_shreq_device on shelter_requests(device_id);
 create table if not exists homes(
@@ -95,10 +96,6 @@ create table if not exists test_runs(id integer primary key autoincrement, kind 
 create table if not exists push_tokens(token text primary key, user_id text not null, platform text, created_at text not null);
 create table if not exists tile_overrides(tile_id text primary key, verdict text not null, p_flood real, by_user text, created_at text not null);
 create table if not exists sessions(token_hash text primary key, user_id text not null, created_at text not null, expires_at text not null);
-create table if not exists iot_devices(
-  id text primary key, name text not null, kind text not null, unit text not null default '', city_id text, shelter_id text, lat real not null, lon real not null,
-  key_hash text not null, warn real, danger real, active integer not null default 1, last_seen text, last_value real, status text not null default 'no data',
-  created_by text, created_at text not null);
 create table if not exists devices(
   id text primary key, city_id text, push_id text, installed integer not null default 0, push_on integer not null default 0,
   user_id text, lang text not null default 'en', ua text, created_at text not null, last_seen text not null, converted_at text, ip text, visits integer not null default 1);
@@ -110,8 +107,6 @@ create table if not exists broadcasts(
   seen integer not null default 0, cleared integer not null default 0, os_id text);
 create table if not exists broadcast_seen(
   broadcast_id text not null, device_id text not null, seen_at text not null, primary key (broadcast_id, device_id));
-create table if not exists iot_readings(id integer primary key autoincrement, device_id text not null, value real not null, ts text not null);
-create index if not exists iot_readings_dev_ts on iot_readings(device_id, ts);
 create table if not exists custom_cities(
   id text primary key, name text not null, province text, lat real not null, lon real not null, factors text not null, level text not null default 'Medium',
   owner_id text, estimated_from text, active integer not null default 1, created_by text, created_at text not null);
@@ -228,6 +223,8 @@ def _connect_pg():
     c.execute("alter table broadcasts add column if not exists seen integer not null default 0")
     c.execute("alter table broadcasts add column if not exists cleared integer not null default 0")
     c.execute("alter table broadcasts add column if not exists os_id text")
+    for ddl in ("staff_seen integer not null default 0", "user_seen integer not null default 1", "progress text", "progress_at text"):
+        c.execute(f"alter table shelter_requests add column if not exists {ddl}")
     c.execute("alter table users add column if not exists pw_hash text")
     for col in ("pw_salt", "phone", "avatar", "area_note"):
         c.execute(f"alter table users add column if not exists {col} text")
@@ -254,6 +251,10 @@ def _connect_sqlite() -> sqlite3.Connection:
     for col, ddl in (("converted_at", "text"), ("ip", "text"), ("visits", "integer not null default 1")):
         if col not in dcols:
             c.execute(f"alter table devices add column {col} {ddl}")
+    rcols = {r[1] for r in c.execute("pragma table_info(shelter_requests)")}
+    for col, ddl in (("staff_seen", "integer not null default 0"), ("user_seen", "integer not null default 1"), ("progress", "text"), ("progress_at", "text")):
+        if col not in rcols:
+            c.execute(f"alter table shelter_requests add column {col} {ddl}")
     bcols = {r[1] for r in c.execute("pragma table_info(broadcasts)")}
     for col, ddl in (("seen", "integer not null default 0"), ("cleared", "integer not null default 0"), ("os_id", "text")):
         if col not in bcols:
@@ -391,7 +392,7 @@ def seed(force: bool = False) -> None:
         return
     if force:
         for t in ("deliveries", "gate_attempts", "activity_log", "alert_drafts", "shelter_checkins", "shelter_reports", "patrol_checkins",
-                  "homes", "reports", "evac_plans", "live_calls", "test_runs", "tile_overrides", "push_tokens", "shelters", "sessions", "custom_cities", "iot_readings", "iot_devices", "users", "settings"):
+                  "homes", "reports", "evac_plans", "live_calls", "test_runs", "tile_overrides", "push_tokens", "shelters", "sessions", "custom_cities", "users", "settings"):
             run(f"delete from {t}")
     if one("select 1 x from users limit 1"):
         return

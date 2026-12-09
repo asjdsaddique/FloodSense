@@ -1,4 +1,4 @@
-"""Live weather, river flow, 7-day rain outlook and the free automatic sensor feed."""
+"""Live weather, river flow, 7-day rain outlook and the free automatic weather feed."""
 from __future__ import annotations
 
 import json

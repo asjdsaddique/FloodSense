@@ -100,27 +100,6 @@ ok("owner sees 1 item", len(c.get("/api/history", headers=H(tok)).json()) == 1)
 ok("guest sees none", c.get("/api/history").json() == [])
 ok("admin does not see others' items", len(c.get("/api/history", headers=A).json()) == 0)
 
-# IoT
-dv = c.get("/api/iot/devices").json()
-ok("demo sensors seeded", len(dv) >= 6 and all("key" not in d for d in dv))
-ok("sensor history", len(c.get(f"/api/iot/devices/{dv[0]['id']}/readings").json()["readings"]) >= 20)
-ok("ingest without key rejected", c.post("/api/iot/ingest", json={"value": 1}).status_code == 401)
-ok("ingest with demo key", c.post("/api/iot/ingest", headers={"X-Device-Key": "demo-key-iot-demo1"}, json={"value": 8.4}).json()["status"] == "danger")
-import time; time.sleep(1.1)
-ok("out-of-range value rejected", c.post("/api/iot/ingest", headers={"X-Device-Key": "demo-key-iot-demo1"}, json={"value": 900}).status_code == 422)
-r = c.post("/api/admin/iot/devices", headers=A, json={"name": "Test gauge", "kind": "river_level", "lat": 27.7, "lon": 68.8, "city_id": "sukkur"})
-ok("admin creates device + gets key", r.status_code == 200 and r.json()["key"].startswith("fsk_"))
-k2, d2 = r.json()["key"], r.json()["id"]
-ok("new key works", c.post("/api/iot/ingest", headers={"X-Device-Key": k2}, json={"batch": [{"value": 5.0}, {"value": 6.6}]}).json()["status"] == "warning")
-nk = c.post(f"/api/admin/iot/devices/{d2}/rotate-key", headers=A).json()["key"]
-time.sleep(1.1)
-ok("rotated key replaces old", c.post("/api/iot/ingest", headers={"X-Device-Key": k2}, json={"value": 1}).status_code == 401 and c.post("/api/iot/ingest", headers={"X-Device-Key": nk}, json={"value": 1}).status_code == 200)
-ok("citizen cannot create device", c.post("/api/admin/iot/devices", headers=H(tok), json={"name": "Evil gauge", "kind": "rain_gauge", "lat": 27, "lon": 68}).status_code == 403)
-ok("simulate runs", c.post("/api/admin/iot/simulate", headers=A).json()["devices"] >= 7)
-sh = c.get("/api/shelters").json()[0]
-ok("counter needs shelter", c.post("/api/admin/iot/devices", headers=A, json={"name": "Counter x", "kind": "shelter_counter", "lat": 27, "lon": 68}).status_code == 422)
-ok("admin deletes device", c.delete(f"/api/admin/iot/devices/{d2}", headers=A).status_code == 200)
-
 # account extras
 ok("profile edit", c.patch("/api/auth/profile", headers=H(tok), json={"phone": "0300-1234567", "avatar": "#0ea5e9", "area_note": "Near canal"}).json()["phone"] == "0300-1234567")
 ok("bad phone rejected", c.patch("/api/auth/profile", headers=H(tok), json={"phone": "abc"}).status_code == 422)

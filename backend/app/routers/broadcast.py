@@ -444,3 +444,60 @@ def test_channels(actor=Depends(get_actor)):
         ok, msg = mailer.send_alert(a["email"], "FloodSense test e-mail", "Test e-mail: alerts are working", "This is a test from FloodSense. If you can read this, e-mail alerts reach your inbox.", "info")
         out["email"] = {"ok": ok, "provider": kind, "to": a["email"], "message": "Sent. Check the inbox and Spam." if ok else msg}
     return out
+
+
+# ------------------------------------------------------------------ clean up guest devices that are not in touch any more
+def _stale_where(days: int, everything: bool) -> tuple:
+    cut = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    w = "user_id is null and last_seen<?"
+    if not everything:
+        w += " and installed=0 and push_on=0"                          # keep devices that can still be reached
+    return w, (cut,)
+
+
+class CleanIn(BaseModel):
+    days: int = Field(14, ge=3, le=365)
+    include_reachable: bool = False                                   # also remove installed-app and push-on guests
+
+
+@router.get("/api/admin/devices/cleanup")
+def cleanup_preview(days: int = 14, include_reachable: bool = False, actor=Depends(get_actor)):
+    need(actor, "admin")
+    days = max(3, min(365, days))
+    w, a = _stale_where(days, include_reachable)
+    n = (db.one(f"select count(*) n from devices where {w}", a) or {"n": 0})["n"]
+    total = (db.one("select count(*) n from devices") or {"n": 0})["n"]
+    sample = db.q(f"select id, city_id, last_seen, visits from devices where {w} order by last_seen limit 5", a)
+    return {"days": days, "stale": n, "total": total, "keep": total - n, "sample": [{"id": "G-" + r["id"][-6:].upper(), "city": r["city_id"], "last_seen": r["last_seen"], "visits": r["visits"]} for r in sample]}
+
+
+@router.post("/api/admin/devices/cleanup")
+def cleanup_run(body: CleanIn, actor=Depends(get_actor)):
+    """Removes guest devices that have not opened FloodSense for N days (never signed in; by default also not installed and without push).
+    Their private saved places are switched off too. Signed-in and converted devices are never touched. The action is written to the audit log."""
+    a = need(actor, "admin")
+    w, args = _stale_where(body.days, body.include_reachable)
+    ids = [r["id"] for r in db.q(f"select id from devices where {w}", args)]
+    for i in range(0, len(ids), 200):
+        chunk = ids[i:i + 200]
+        ph = ",".join("?" * len(chunk))
+        db.run(f"update custom_cities set active=0 where owner_id in ({','.join('?' * len(chunk))})", tuple("g:" + x for x in chunk))
+        db.run(f"delete from broadcast_seen where device_id in ({ph})", tuple(chunk))
+        db.run(f"delete from devices where id in ({ph})", tuple(chunk))
+    db.log(a, "devices_cleanup", "device", "*", {"removed": len(ids), "days": body.days, "include_reachable": body.include_reachable})
+    return {"ok": True, "removed": len(ids), "left": (db.one("select count(*) n from devices") or {"n": 0})["n"]}
+
+
+@router.delete("/api/admin/devices/{device_id}")
+def delete_device(device_id: str, actor=Depends(get_actor)):
+    a = need(actor, "admin")
+    d = db.one("select id, user_id from devices where id=?", (device_id,))
+    if not d:
+        raise HTTPException(404, "Device not found")
+    if d["user_id"]:
+        raise HTTPException(409, "This device belongs to a signed-in account. Remove it by deleting the account.")
+    db.run("update custom_cities set active=0 where owner_id=?", ("g:" + device_id,))
+    db.run("delete from broadcast_seen where device_id=?", (device_id,))
+    db.run("delete from devices where id=?", (device_id,))
+    db.log(a, "device_deleted", "device", device_id, {})
+    return {"ok": True}

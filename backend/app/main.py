@@ -23,7 +23,7 @@ from app.core.hooks import hooks
 from app.db import backup as ops_backup
 from app.db import database as ops_db
 from app.middleware import register_middleware
-from app.routers import (accounts, admin, broadcast, forecast, history, image, iot, live, metrics, predict, records, reports,
+from app.routers import (accounts, admin, broadcast, forecast, history, image, live, metrics, predict, records, reports,
                          session, shelter_requests, shelters, system, twin, warnings as warning_routes)
 from app.services.image_model import classify_pil, image_summary
 from app.services.live_weather import live_logged
@@ -40,9 +40,9 @@ app.mount("/assets", StaticFiles(directory=ASSETS), name="assets")
 hooks.update(rank_all=rank_all, predict=lambda vals, ml: run_model(vals, ml), live=live_logged, classify=classify_pil,
              model_summary=MODEL_SUMMARY, image_summary=image_summary)
 
-# Same order as before: model endpoints first, then operations, accounts and sensors.
+# Same order as before: model endpoints first, then operations and accounts.
 for r in (system, predict, history, live, records, image, forecast,
-          session, warning_routes, twin, shelter_requests, shelters, reports, metrics, admin, accounts, iot, broadcast):
+          session, warning_routes, twin, shelter_requests, shelters, reports, metrics, admin, accounts, broadcast):
     app.include_router(r.router)
 
 # ---- start-up
@@ -50,7 +50,6 @@ print("ops backup:", ops_backup.restore_if_missing())   # free persistence: rest
 ops_db.seed()
 ops_db.ensure_demo_passwords()      # demo accounts (u-...) share one password, see /api/auth/demo-accounts
 ops_db.ensure_admin_from_env()      # ADMIN_EMAIL + ADMIN_PASSWORD create the first real admin
-iot.seed_demo()
 ops_backup.start_background()
 
 

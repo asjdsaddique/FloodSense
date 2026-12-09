@@ -66,7 +66,7 @@ def live_for(lat: float, lon: float, name: str):
 
 
 
-# ---- free "auto sensors": rain and river flow for every city from Open-Meteo (no key, no hardware)
+# ---- free automatic weather: rain and river flow for every city from Open-Meteo (no key, no hardware)
 def feed_status(rain_today: float, ratio: Optional[float]) -> str:
     if rain_today >= 50 or (ratio is not None and ratio >= 1.8):
         return "danger"

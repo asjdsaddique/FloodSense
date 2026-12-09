@@ -1,4 +1,4 @@
-"""Admin console: users, roles, settings, audit log, sensors and data export."""
+"""Admin console: users, roles, settings, audit log and data export."""
 from __future__ import annotations
 
 import json
