@@ -1,6 +1,7 @@
 """Flood digital twin (F3) - a small elevation-based simulator and personal evacuation planner.
 
-Terrain: a cropped DEM for ONE pilot district (the Indus floodplain at Sukkur, Sindh).
+Terrain: any place in Pakistan. A real Copernicus DEM window is fetched for the chosen place (services/elevation.py); the demo
+Sukkur district is used offline or as a fallback.
   * If backend/data/dem/pilot_dem.npy (or a GeoTIFF read through rasterio) exists, it is used.
   * Otherwise a deterministic synthetic floodplain DEM is generated so the demo runs offline.
     The synthetic terrain is clearly labelled "synthetic" in every API response.
@@ -94,6 +95,90 @@ if DEM_SOURCE.startswith("real"):
     except Exception:
         pass
 
+
+@dataclass
+class Terrain:
+    """One elevation window the simulator runs on. Row 0 is the NORTH edge."""
+    id: str
+    name: str
+    lat: float
+    lon: float
+    n: int
+    cell_m: float
+    dem: np.ndarray
+    river: np.ndarray
+    river_bed: float
+    source: str
+    bounds: Dict
+
+    def cell(self, lat: float, lon: float) -> Optional[Tuple[int, int]]:
+        b = self.bounds
+        if not (b["south"] <= lat <= b["north"] and b["west"] <= lon <= b["east"]):
+            return None
+        r = int((b["north"] - lat) / (b["north"] - b["south"]) * self.n)
+        c = int((lon - b["west"]) / (b["east"] - b["west"]) * self.n)
+        return min(self.n - 1, max(0, r)), min(self.n - 1, max(0, c))
+
+    def latlon(self, r: float, c: float) -> Tuple[float, float]:
+        b = self.bounds
+        return (b["north"] - (r + 0.5) / self.n * (b["north"] - b["south"]), b["west"] + (c + 0.5) / self.n * (b["east"] - b["west"]))
+
+
+def detect_river(dem: np.ndarray) -> np.ndarray:
+    """Water source for a real DEM: the biggest connected group of the lowest cells (the valley floor / river channel)."""
+    from scipy import ndimage
+    n = dem.shape[0]
+    best = np.zeros_like(dem, dtype=bool)
+    for pct in (4.0, 3.0, 2.0, 1.2):
+        mask = dem <= np.percentile(dem, pct)
+        lab, k = ndimage.label(mask, structure=np.ones((3, 3)))
+        if k == 0:
+            continue
+        sizes = ndimage.sum(mask, lab, range(1, k + 1))
+        best = lab == (1 + int(np.argmax(sizes)))
+        if 6 <= best.sum() <= 0.12 * n * n and best.sum() >= int(0.004 * n * n):
+            break
+    return best
+
+
+def river_from_point(dem: np.ndarray, r0: int, c0: int, tol_m: float = 1.5, limit: int = 600) -> np.ndarray:
+    """Water source chosen by the user: the clicked cell plus connected cells not higher than it by more than tol_m."""
+    n = dem.shape[0]
+    base = float(dem[r0, c0])
+    mask = np.zeros_like(dem, dtype=bool)
+    mask[r0, c0] = True
+    stack, count = [(r0, c0)], 1
+    while stack and count < limit:
+        r, c = stack.pop()
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                nr, nc = r + dr, c + dc
+                if 0 <= nr < n and 0 <= nc < n and not mask[nr, nc] and dem[nr, nc] <= base + tol_m:
+                    mask[nr, nc] = True
+                    stack.append((nr, nc))
+                    count += 1
+    return mask
+
+
+def build_terrain(name: str, lat: float, lon: float, dem: np.ndarray, geom: Dict, river_pt: Optional[Tuple[float, float]] = None) -> Terrain:
+    n = dem.shape[0]
+    b = {k: geom[k] for k in ("south", "north", "west", "east")}
+    t = Terrain(f"dem-{lat:.3f}-{lon:.3f}", name, lat, lon, n, geom["cell_m"], dem.astype(np.float32), np.zeros(dem.shape, bool), 0.0,
+                "real Copernicus DEM (Open-Meteo elevation API, 90 m)", b)
+    mask = None
+    if river_pt:
+        cell = t.cell(river_pt[0], river_pt[1])
+        if cell:
+            mask = river_from_point(dem, cell[0], cell[1])
+    if mask is None:
+        mask = detect_river(dem)
+    t.river = mask
+    t.river_bed = float(np.median(dem[mask]))
+    return t
+
+
+PILOT_TERRAIN = Terrain(PILOT["id"], PILOT["name"], PILOT["lat"], PILOT["lon"], N, CELL_M, DEM, RIVER, RIVER_BED_M, DEM_SOURCE, dict(BOUNDS))
+
 # ---- simulation ------------------------------------------------------------------
 _NB4 = [(-1, 0), (1, 0), (0, -1), (0, 1)]
 
@@ -106,16 +191,18 @@ class SimResult:
     depth: np.ndarray          # metres, 0 where dry
     arrival_h: np.ndarray      # hours until water arrives, inf where never
     flooded_cells: int
+    terrain: "Terrain" = None  # the terrain this result belongs to
 
 
-def simulate(rise_m: float, rate_m_per_h: float = 0.35) -> SimResult:
+def simulate(rise_m: float, rate_m_per_h: float = 0.35, terrain: Optional["Terrain"] = None) -> SimResult:
+    T = terrain or PILOT_TERRAIN
     """Dijkstra flood-fill. rise_m: river rise above bed (m). rate: how fast the river climbs (m/h)."""
     rise_m = float(max(0.0, min(rise_m, 25.0)))
     rate = float(max(0.02, min(rate_m_per_h, 3.0)))
-    W = RIVER_BED_M + rise_m
-    arrival = np.full((N, N), np.inf, dtype=np.float64)
+    W = T.river_bed + rise_m
+    arrival = np.full((T.n, T.n), np.inf, dtype=np.float64)
     heap: List[Tuple[float, int, int]] = []
-    rs, cs = np.nonzero(RIVER)
+    rs, cs = np.nonzero(T.river)
     for r, c in zip(rs, cs):
         arrival[r, c] = 0.0
         heapq.heappush(heap, (0.0, int(r), int(c)))
@@ -125,56 +212,59 @@ def simulate(rise_m: float, rate_m_per_h: float = 0.35) -> SimResult:
             continue
         for dr, dc in _NB4:
             nr, nc = r + dr, c + dc
-            if not (0 <= nr < N and 0 <= nc < N):
+            if not (0 <= nr < T.n and 0 <= nc < T.n):
                 continue
-            e = float(DEM[nr, nc])
+            e = float(T.dem[nr, nc])
             if e >= W:
                 continue
             head = max(0.05, W - e)                         # more head -> faster flow
             speed = min(1.5, 0.12 + 0.55 * head)            # m/s across the floodplain
-            travel_h = CELL_M / speed / 3600.0
-            rise_t = max(0.0, (e - RIVER_BED_M)) / rate     # river has not reached this height before this
+            travel_h = T.cell_m / speed / 3600.0
+            rise_t = max(0.0, (e - T.river_bed)) / rate     # river has not reached this height before this
             nt = max(t + travel_h, rise_t)
             if nt < arrival[nr, nc]:
                 arrival[nr, nc] = nt
                 heapq.heappush(heap, (nt, nr, nc))
     flooded = np.isfinite(arrival)
-    depth = np.where(flooded, np.maximum(0.0, W - DEM), 0.0)
-    return SimResult(rise_m, rate, W, depth.astype(np.float32), arrival, int(flooded.sum()))
+    depth = np.where(flooded, np.maximum(0.0, W - T.dem), 0.0)
+    return SimResult(rise_m, rate, W, depth.astype(np.float32), arrival, int(flooded.sum()), T)
 
 
 def grid_payload(sim: SimResult, with_dem: bool = True) -> Dict:
+    T = sim.terrain
     arr = np.where(np.isfinite(sim.arrival_h), np.round(sim.arrival_h, 2), -1.0)
     out = {
-        "n": N, "cell_m": CELL_M, "bounds": BOUNDS, "dem_source": DEM_SOURCE, "river_bed_m": RIVER_BED_M,
+        "n": T.n, "cell_m": T.cell_m, "bounds": T.bounds, "dem_source": T.source, "river_bed_m": T.river_bed,
         "rise_m": sim.rise_m, "rate_m_per_h": sim.rate_m_per_h, "water_level_m": round(sim.water_level, 2),
         "depth": np.round(sim.depth, 2).ravel().tolist(), "arrival_h": arr.ravel().tolist(),
-        "flooded_cells": sim.flooded_cells, "flooded_km2": round(sim.flooded_cells * CELL_M * CELL_M / 1e6, 2),
+        "flooded_cells": sim.flooded_cells, "flooded_km2": round(sim.flooded_cells * T.cell_m * T.cell_m / 1e6, 2),
         "max_depth_m": round(float(sim.depth.max()), 2),
     }
     if with_dem:
-        out["elevation"] = np.round(DEM, 1).ravel().tolist()
-        out["river"] = RIVER.astype(int).ravel().tolist()
+        out["elevation"] = np.round(T.dem, 1).ravel().tolist()
+        out["river"] = T.river.astype(int).ravel().tolist()
     return out
 
 
 def impact_at(sim: SimResult, lat: float, lon: float) -> Dict:
-    cell = latlon_to_cell(lat, lon)
+    T = sim.terrain
+    cell = T.cell(lat, lon)
     if cell is None:
         return {"in_model": False}
     r, c = cell
     a = float(sim.arrival_h[r, c])
-    return {"in_model": True, "row": r, "col": c, "elevation_m": round(float(DEM[r, c]), 1),
+    return {"in_model": True, "row": r, "col": c, "elevation_m": round(float(T.dem[r, c]), 1),
             "floods": bool(np.isfinite(a)), "arrival_h": None if not np.isfinite(a) else round(a, 2),
             "depth_m": round(float(sim.depth[r, c]), 2),
-            "margin_m": round(float(sim.water_level - DEM[r, c]), 2)}
+            "margin_m": round(float(sim.water_level - T.dem[r, c]), 2)}
 
 
 def tiles(sim: SimResult, tile: int = 8, thresh: float = 0.15) -> List[Dict]:
+    T = sim.terrain
     """Aggregate cells into map tiles (like satellite image tiles): flooded when >= thresh of the cells are wet."""
     out = []
-    for r0 in range(0, N, tile):
-        for c0 in range(0, N, tile):
+    for r0 in range(0, T.n, tile):
+        for c0 in range(0, T.n, tile):
             block = sim.depth[r0:r0 + tile, c0:c0 + tile]
             frac = float((block > 0.05).mean())
             out.append({"id": f"t{r0 // tile}_{c0 // tile}", "row": r0 // tile, "col": c0 // tile,
@@ -209,10 +299,11 @@ def household_needs(h: Dict) -> Dict:
 
 def route_time_dependent(sim: SimResult, start: Tuple[int, int], goal: Tuple[int, int], depart_h: float, speed_kmh: float,
                          vehicle: bool) -> Optional[Dict]:
+    T = sim.terrain
     """Time-dependent Dijkstra. A cell is blocked once flood water has arrived there (arrival <= current time).
     Walking needs depth < 0.3 m to wade; vehicles are stopped by 0.15 m. Moving through wet cells costs extra time."""
     spd = speed_kmh * 1000.0 / 3600.0                      # m/s
-    step = CELL_M / spd / 3600.0                           # hours per straight cell
+    step = T.cell_m / spd / 3600.0                           # hours per straight cell
     limit = 0.15 if vehicle else 0.30
     dist = {start: depart_h}
     prev: Dict[Tuple[int, int], Tuple[int, int]] = {}
@@ -226,15 +317,15 @@ def route_time_dependent(sim: SimResult, start: Tuple[int, int], goal: Tuple[int
         r, c = cur
         for dr, dc in _NB4:
             nr, nc = r + dr, c + dc
-            if not (0 <= nr < N and 0 <= nc < N):
+            if not (0 <= nr < T.n and 0 <= nc < T.n):
                 continue
             nt = t + step
             a = sim.arrival_h[nr, nc]
             if np.isfinite(a) and a <= nt and sim.depth[nr, nc] > limit:
                 continue                                    # already under water by the time we get there
-            if RIVER[nr, nc]:
+            if T.river[nr, nc]:
                 continue                                    # no crossing the river channel (no bridge in the model)
-            slope = abs(float(DEM[nr, nc] - DEM[r, c])) / CELL_M
+            slope = abs(float(T.dem[nr, nc] - T.dem[r, c])) / T.cell_m
             nt += step * min(0.8, slope * 25)               # climbing is slower
             if nt < dist.get((nr, nc), 1e9):
                 dist[(nr, nc)] = nt
@@ -247,23 +338,24 @@ def route_time_dependent(sim: SimResult, start: Tuple[int, int], goal: Tuple[int
         path.append(prev[path[-1]])
     path.reverse()
     return {"path": path, "eta_h": round(dist[goal] - depart_h, 3), "arrive_abs_h": round(dist[goal], 3),
-            "distance_km": round((len(path) - 1) * CELL_M / 1000.0, 2)}
+            "distance_km": round((len(path) - 1) * T.cell_m / 1000.0, 2)}
 
 
 def plan_evacuation(sim: SimResult, home_lat: float, home_lon: float, household: Dict, shelters: List[Dict]) -> Dict:
+    T = sim.terrain
     """Personal plan: when to leave, safest route, suitable shelter, checklist. Pure rules (no LLM needed)."""
     hn = household_needs(household)
     imp = impact_at(sim, home_lat, home_lon)
     if not imp["in_model"]:
         return {"ok": False, "reason": "outside_model",
-                "message": "This location is outside the pilot-district elevation model. Use the general Preparedness guide."}
+                "message": "This location is outside the elevation window. Choose the place again or use the general Preparedness guide."}
     home_cell = (imp["row"], imp["col"])
     SAFETY_BUFFER_H = 0.5
     impact_h = imp["arrival_h"] if imp["floods"] else None
 
     candidates = []
     for s in shelters:
-        sc = latlon_to_cell(s["lat"], s["lon"])
+        sc = T.cell(s["lat"], s["lon"])
         if sc is None or s.get("condition") in ("closed", "full"):
             continue
         free = int(s["capacity"]) - int(s["occupancy"])
@@ -296,10 +388,10 @@ def plan_evacuation(sim: SimResult, home_lat: float, home_lon: float, household:
         status = "leave_now" if leave_by_h <= 0 else "leave_later"
     # re-run the route starting at the real departure time so water arrival on the way is respected
     move_at = 0.0 if status == "dry" else max(0.0, leave_by_h) + prep_h     # start walking/driving after preparing
-    sc = latlon_to_cell(best["shelter"]["lat"], best["shelter"]["lon"])
+    sc = T.cell(best["shelter"]["lat"], best["shelter"]["lon"])
     timed = route_time_dependent(sim, home_cell, sc, move_at, hn["speed_kmh"], hn["vehicle"])
     route = timed or best["route"]
-    pts = [cell_to_latlon(r, c) for r, c in route["path"][::2] + [route["path"][-1]]]
+    pts = [T.latlon(r, c) for r, c in route["path"][::2] + [route["path"][-1]]]
     alt = [{"shelter_id": c["shelter"]["id"], "name": c["shelter"]["name"], "eta_min": round(c["route"]["eta_h"] * 60),
             "missing": c["missing"]} for c in candidates[1:3]]
 
@@ -356,14 +448,15 @@ def plan_evacuation(sim: SimResult, home_lat: float, home_lon: float, household:
                         + ("فوراً روانہ ہوں۔" if status == "leave_now" else f"زیادہ سے زیادہ {hm(leave_by_h).replace('min', 'منٹ').replace('h', 'گھنٹے')} میں روانہ ہوں۔")))
                       + f" پناہ گاہ: {s['name']} ({route['distance_km']} کلومیٹر)۔",
         "checklist_en": checklist, "checklist_ur": checklist_ur,
-        "model": {"dem": DEM_SOURCE, "rise_m": sim.rise_m, "rate_m_per_h": sim.rate_m_per_h},
+        "model": {"dem": T.source, "rise_m": sim.rise_m, "rate_m_per_h": sim.rate_m_per_h},
     }
 
 
 def safe_high_ground(count: int = 8) -> List[Tuple[float, float]]:
+    T = PILOT_TERRAIN
     """Cells that stay dry in a 7 m flood, spread across the district - used to seed demo shelters (deterministic)."""
     sim = simulate(7.0, 0.5)
-    ok = np.argwhere((~np.isfinite(sim.arrival_h)) & ~RIVER)
+    ok = np.argwhere((~np.isfinite(sim.arrival_h)) & ~T.river)
     if len(ok) == 0:
         return []
     order = np.random.default_rng(11).permutation(len(ok))
@@ -374,4 +467,4 @@ def safe_high_ground(count: int = 8) -> List[Tuple[float, float]]:
             picks.append((r, c))
         if len(picks) >= count:
             break
-    return [cell_to_latlon(r, c) for r, c in picks]
+    return [T.latlon(r, c) for r, c in picks]

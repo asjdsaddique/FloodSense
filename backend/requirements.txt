@@ -11,3 +11,4 @@ langgraph
 requests
 # NOTE: PyTorch is NOT here on purpose (it needs far more memory than free hosting gives).
 # For the "Image check" page install it separately:  pip install -r requirements-image.txt
+scipy

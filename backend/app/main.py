@@ -24,7 +24,7 @@ from app.db import backup as ops_backup
 from app.db import database as ops_db
 from app.middleware import register_middleware
 from app.routers import (accounts, admin, broadcast, conditions, forecast, history, image, live, metrics, predict, records, reports,
-                         session, shelter_requests, shelters, system, warnings as warning_routes)
+                         session, shelter_requests, shelters, system, twin, warnings as warning_routes)
 from app.services.image_model import classify_pil, image_summary
 from app.services.live_weather import live_logged
 from app.services.ranking import rank_all
@@ -41,7 +41,7 @@ hooks.update(rank_all=rank_all, predict=lambda vals, ml: run_model(vals, ml), li
              model_summary=MODEL_SUMMARY, image_summary=image_summary)
 
 # Same order as before: model endpoints first, then operations and accounts.
-for r in (system, predict, history, live, records, image, forecast,
+for r in (system, predict, history, live, records, image, forecast, twin,
           session, warning_routes, conditions, shelter_requests, shelters, reports, metrics, admin, accounts, broadcast):
     app.include_router(r.router)
 

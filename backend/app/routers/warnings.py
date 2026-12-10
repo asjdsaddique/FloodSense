@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from app.core.auth import STAFF, get_actor, need
 from app.core.hooks import hooks
 from app.db import database as db
+from app.services import digital_twin as twin
 from app.services import warning_agent as agents
 
 router = APIRouter()
@@ -68,7 +69,11 @@ def _run_city(r: Dict, body: AgentRunIn, a: Dict, min_level: str, use_llm: bool)
         ws = [w["rain_mm"] for w in (lv.get("weather") or []) if w.get("rain_mm") is not None]
         if ws:
             live = {"rain_mm_24h": max(ws[-8:-5] or [0])}
-    impact_h = None                      # no flood-travel-time model: alerts are based on risk and live rain only
+    impact_h = None
+    if r["id"] == "sukkur":
+        sim = twin.simulate(_scenario_rise(risk["probability"]), 0.4)
+        imp = twin.impact_at(sim, r["lat"], r["lon"] - 0.02)
+        impact_h = imp.get("arrival_h")
     st = agents.run_agents({"id": r["id"], "name": r["name"]}, risk, live, impact_h, min_level, use_llm)
     trace = st.get("trace", [])
     for step in trace:

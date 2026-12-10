@@ -5,41 +5,80 @@ import hashlib
 import json
 import time
 
-from fastapi import APIRouter, Depends
+from typing import Dict, Optional
+
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from app.core.auth import get_actor, need
 from app.db import database as db
 from app.routers.shelters import public_shelters
 from app.services import digital_twin as twin
+from app.services import elevation as elev
 
 router = APIRouter()
 
 
-def _in_district(rows):
-    """The twin is one pilot district: only shelters inside its terrain grid (not the demo shelters of other cities) belong on its map."""
-    b = twin.BOUNDS
+_TERRAINS: Dict[str, twin.Terrain] = {}
+
+
+def get_terrain(lat: Optional[float], lon: Optional[float], size_km: float = 20.0, river_lat: Optional[float] = None, river_lon: Optional[float] = None,
+                name: Optional[str] = None, fallback_pilot: bool = False) -> twin.Terrain:
+    """Terrain for a chosen place: a real Copernicus DEM window (anywhere in Pakistan), or the Sukkur demo terrain when no place is given.
+    fallback_pilot: if the elevation service is unreachable and the place is inside the demo district, use the demo terrain."""
+    if lat is None or lon is None:
+        return twin.PILOT_TERRAIN
+    if not (23.0 <= lat <= 38.0 and 60.0 <= lon <= 78.0):
+        raise HTTPException(422, "Choose a place inside Pakistan.")
+    size = max(10.0, min(40.0, float(size_km or 20.0)))
+    rp = (round(river_lat, 4), round(river_lon, 4)) if river_lat is not None and river_lon is not None else None
+    key = f"{elev.snap(lat)}|{elev.snap(lon)}|{size}|{rp}"
+    t = _TERRAINS.get(key)
+    if t is None:
+        try:
+            dem, geom = elev.fetch_grid(lat, lon, size, 40)
+        except elev.ElevationError as e:
+            if fallback_pilot and twin.PILOT_TERRAIN.cell(lat, lon):
+                return twin.PILOT_TERRAIN
+            raise HTTPException(503, f"{e} Try again in a moment, or use the Sukkur demo terrain.")
+        t = twin.build_terrain((name or f"Area near {lat:.2f}, {lon:.2f}")[:80], elev.snap(lat), elev.snap(lon), dem, geom, rp)
+        if len(_TERRAINS) > 24:
+            _TERRAINS.pop(next(iter(_TERRAINS)))
+        _TERRAINS[key] = t
+    return t
+
+
+def _in_area(rows, T: twin.Terrain):
+    """Only shelters inside the terrain window belong on its map."""
+    b = T.bounds
     return [s for s in rows if b["south"] <= s["lat"] <= b["north"] and b["west"] <= s["lon"] <= b["east"]]
+
 
 # =============================================================================== F3: digital twin + planner
 @router.get("/api/twin/terrain")
-def terrain():
-    sim = twin.simulate(0.0, 0.3)
+def terrain(area_lat: Optional[float] = None, area_lon: Optional[float] = None, size_km: float = 20.0, river_lat: Optional[float] = None,
+            river_lon: Optional[float] = None, name: Optional[str] = None):
+    T = get_terrain(area_lat, area_lon, size_km, river_lat, river_lon, name)
+    sim = twin.simulate(0.0, 0.3, T)
     g = twin.grid_payload(sim, with_dem=True)
     g.pop("depth"), g.pop("arrival_h")
+    g["area"] = {"id": T.id, "name": T.name, "lat": T.lat, "lon": T.lon, "custom": T is not twin.PILOT_TERRAIN, "size_km": round(T.n * T.cell_m / 1000.0, 1),
+                 "river_cells": int(T.river.sum()), "elev_min": round(float(T.dem.min()), 1), "elev_max": round(float(T.dem.max()), 1)}
     g["pilot"] = twin.PILOT
-    g["shelters"] = _in_district(public_shelters())
+    g["shelters"] = _in_area(public_shelters(), T)
     return g
 
 
 @router.get("/api/twin/simulate")
-def simulate(rise: float = 6.0, rate: float = 0.4):
+def simulate(rise: float = 6.0, rate: float = 0.4, area_lat: Optional[float] = None, area_lon: Optional[float] = None, size_km: float = 20.0,
+             river_lat: Optional[float] = None, river_lon: Optional[float] = None):
+    T = get_terrain(area_lat, area_lon, size_km, river_lat, river_lon)
     t0 = time.time()
-    sim = twin.simulate(rise, rate)
+    sim = twin.simulate(rise, rate, T)
     g = twin.grid_payload(sim, with_dem=False)
     g["seconds"] = round(time.time() - t0, 3)
     imp = []
-    for s in _in_district(public_shelters()):
+    for s in _in_area(public_shelters(), T):
         i = twin.impact_at(sim, s["lat"], s["lon"])
         imp.append({"id": s["id"], "floods": i.get("floods"), "arrival_h": i.get("arrival_h")})
     g["shelter_impact"] = imp
@@ -47,8 +86,10 @@ def simulate(rise: float = 6.0, rate: float = 0.4):
 
 
 @router.get("/api/twin/impact")
-def impact(lat: float, lon: float, rise: float = 6.0, rate: float = 0.4):
-    return twin.impact_at(twin.simulate(rise, rate), lat, lon)
+def impact(lat: float, lon: float, rise: float = 6.0, rate: float = 0.4, area_lat: Optional[float] = None, area_lon: Optional[float] = None,
+           size_km: float = 20.0, river_lat: Optional[float] = None, river_lon: Optional[float] = None):
+    T = get_terrain(area_lat, area_lon, size_km, river_lat, river_lon)
+    return twin.impact_at(twin.simulate(rise, rate, T), lat, lon)
 
 
 class HouseholdIn(BaseModel):
@@ -67,11 +108,14 @@ class PlanIn(BaseModel):
     rise: float = Field(6.0, ge=0, le=20)
     rate: float = Field(0.4, ge=0.05, le=3)
     save: bool = True
+    size_km: float = Field(20.0, ge=10, le=40)
+    demo: bool = False                # True = use the Sukkur demo terrain instead of the real elevation around the home
 
 
 @router.post("/api/plan")
 def make_plan(body: PlanIn, actor=Depends(get_actor)):
-    sim = twin.simulate(body.rise, body.rate)
+    T = twin.PILOT_TERRAIN if body.demo else get_terrain(body.lat, body.lon, body.size_km, fallback_pilot=True)
+    sim = twin.simulate(body.rise, body.rate, T)
     shelters = db.q("select * from shelters where verified=1")
     plan = twin.plan_evacuation(sim, body.lat, body.lon, body.household.model_dump(), shelters)
     if actor and body.save and plan.get("ok"):
