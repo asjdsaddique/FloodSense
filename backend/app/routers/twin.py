@@ -15,6 +15,12 @@ from app.services import digital_twin as twin
 
 router = APIRouter()
 
+
+def _in_district(rows):
+    """The twin is one pilot district: only shelters inside its terrain grid (not the demo shelters of other cities) belong on its map."""
+    b = twin.BOUNDS
+    return [s for s in rows if b["south"] <= s["lat"] <= b["north"] and b["west"] <= s["lon"] <= b["east"]]
+
 # =============================================================================== F3: digital twin + planner
 @router.get("/api/twin/terrain")
 def terrain():
@@ -22,7 +28,7 @@ def terrain():
     g = twin.grid_payload(sim, with_dem=True)
     g.pop("depth"), g.pop("arrival_h")
     g["pilot"] = twin.PILOT
-    g["shelters"] = public_shelters()
+    g["shelters"] = _in_district(public_shelters())
     return g
 
 
@@ -33,7 +39,7 @@ def simulate(rise: float = 6.0, rate: float = 0.4):
     g = twin.grid_payload(sim, with_dem=False)
     g["seconds"] = round(time.time() - t0, 3)
     imp = []
-    for s in public_shelters():
+    for s in _in_district(public_shelters()):
         i = twin.impact_at(sim, s["lat"], s["lon"])
         imp.append({"id": s["id"], "floods": i.get("floods"), "arrival_h": i.get("arrival_h")})
     g["shelter_impact"] = imp
@@ -66,7 +72,7 @@ class PlanIn(BaseModel):
 @router.post("/api/plan")
 def make_plan(body: PlanIn, actor=Depends(get_actor)):
     sim = twin.simulate(body.rise, body.rate)
-    shelters = db.q("select * from shelters")
+    shelters = db.q("select * from shelters where verified=1")
     plan = twin.plan_evacuation(sim, body.lat, body.lon, body.household.model_dump(), shelters)
     if actor and body.save and plan.get("ok"):
         pid = "p-" + hashlib.sha1(f"{actor['id']}{time.time()}".encode()).hexdigest()[:8]

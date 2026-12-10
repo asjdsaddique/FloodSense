@@ -42,13 +42,14 @@ def live_for(lat: float, lon: float, name: str):
         w = get_json(
             "https://api.open-meteo.com/v1/forecast"
             f"?latitude={lat}&longitude={lon}"
-            "&daily=precipitation_sum,precipitation_probability_max,temperature_2m_max"
+            "&daily=precipitation_sum,precipitation_probability_max,temperature_2m_max,temperature_2m_min,weather_code"
             "&past_days=3&forecast_days=7&timezone=auto"
         )
         d = w["daily"]
         out["weather"] = [
             {"date": d["time"][i], "rain_mm": d["precipitation_sum"][i],
-             "rain_prob": d["precipitation_probability_max"][i], "temp_max": d["temperature_2m_max"][i]}
+             "rain_prob": d["precipitation_probability_max"][i], "temp_max": d["temperature_2m_max"][i],
+             "temp_min": d.get("temperature_2m_min", [None] * len(d["time"]))[i], "code": d.get("weather_code", [None] * len(d["time"]))[i]}
             for i in range(len(d["time"]))
         ]
         out["available"] = True

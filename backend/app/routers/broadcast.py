@@ -456,14 +456,14 @@ def _stale_where(days: int, everything: bool) -> tuple:
 
 
 class CleanIn(BaseModel):
-    days: int = Field(14, ge=3, le=365)
+    days: int = Field(14, ge=0, le=365)             # 0 = every guest, whatever its age
     include_reachable: bool = False                                   # also remove installed-app and push-on guests
 
 
 @router.get("/api/admin/devices/cleanup")
 def cleanup_preview(days: int = 14, include_reachable: bool = False, actor=Depends(get_actor)):
     need(actor, "admin")
-    days = max(3, min(365, days))
+    days = max(0, min(365, days))
     w, a = _stale_where(days, include_reachable)
     n = (db.one(f"select count(*) n from devices where {w}", a) or {"n": 0})["n"]
     total = (db.one("select count(*) n from devices") or {"n": 0})["n"]
@@ -501,3 +501,22 @@ def delete_device(device_id: str, actor=Depends(get_actor)):
     db.run("delete from devices where id=?", (device_id,))
     db.log(a, "device_deleted", "device", device_id, {})
     return {"ok": True}
+
+
+class PickIn(BaseModel):
+    ids: List[str] = Field(..., min_length=1, max_length=500)
+
+
+@router.post("/api/admin/devices/delete")
+def delete_picked(body: PickIn, actor=Depends(get_actor)):
+    """Removes the guest devices the admin ticked in the list (any age). Signed-in devices are skipped."""
+    a = need(actor, "admin")
+    ids = [r["id"] for r in db.q(f"select id from devices where user_id is null and id in ({','.join('?' * len(body.ids))})", tuple(body.ids))]
+    for i in range(0, len(ids), 200):
+        chunk = ids[i:i + 200]
+        ph = ",".join("?" * len(chunk))
+        db.run(f"update custom_cities set active=0 where owner_id in ({ph})", tuple("g:" + x for x in chunk))
+        db.run(f"delete from broadcast_seen where device_id in ({ph})", tuple(chunk))
+        db.run(f"delete from devices where id in ({ph})", tuple(chunk))
+    db.log(a, "devices_deleted", "device", "*", {"removed": len(ids), "asked": len(body.ids)})
+    return {"ok": True, "removed": len(ids), "skipped": len(body.ids) - len(ids)}

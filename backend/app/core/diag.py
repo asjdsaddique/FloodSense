@@ -84,7 +84,7 @@ def problems() -> List[Dict[str, str]]:
     if rail and (os.environ.get("RAILWAY_DOCKERFILE_PATH") or _v("FLOOD_MODEL_URL")) and not off:
         out.append(_p("error", "image-model", "RAILWAY_DOCKERFILE_PATH / FLOOD_MODEL_URL are set: loading PyTorch + the model runs this service out of memory (restart loop, 502, CORS errors).", "Delete both (and IMAGE_TTA) and set IMAGE_ENABLED=0. Run the model on your laptop: python local_model_server.py"))
     elif rail and not off:
-        out.append(_p("info", "image-model", "IMAGE_ENABLED is not 0: the cloud will try to load the photo model if PyTorch is installed.", "On the Railway trial/free plan set IMAGE_ENABLED=0 and run the model on your laptop (docs/LOCAL_MODEL.md)."))
+        out.append(_p("info", "image-model", "IMAGE_ENABLED is not 0: the cloud will try to load the photo model if PyTorch is installed.", "On the Railway trial/free plan set IMAGE_ENABLED=0 and run the model on your laptop (the README)."))
     return out
 
 

@@ -9,6 +9,7 @@ from typing import Dict, List, Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from app.services.conditions import describe
 from app.services.live_weather import live_logged
 from app.services.risk_model import level_for, run_model
 from app.routers import accounts
@@ -116,8 +117,8 @@ def week(body: WeekIn):
                 why.append(f"river {ratio:.1f}x normal")
         p = run_model(vals, level)
         lvl = level_for(p)
-        days.append({"date": d, "weekday": _weekday(d), "rain_mm": rain, "rain_prob": w.get("rain_prob") if w else None, "temp_max": w.get("temp_max") if w else None,
-                     "river": round(rv[d], 1) if d in rv else None, "river_ratio": round(ratio, 2) if ratio is not None else None,
+        days.append({"date": d, "weekday": _weekday(d), "rain_mm": rain, "rain_prob": w.get("rain_prob") if w else None, "temp_max": w.get("temp_max") if w else None, "temp_min": w.get("temp_min") if w else None,
+                     "weather": describe(w.get("code")) if w and w.get("code") is not None else None, "river": round(rv[d], 1) if d in rv else None, "river_ratio": round(ratio, 2) if ratio is not None else None,
                      "probability": round(p, 4), "level": lvl["level"], "color": lvl["color"], "why": why})
     live_rain = any(x["rain_mm"] is not None for x in days)
     live_river = any(x["river_ratio"] is not None for x in days)
