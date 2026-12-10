@@ -36,7 +36,7 @@ def get_terrain(lat: Optional[float], lon: Optional[float], size_km: float = 20.
     t = _TERRAINS.get(key)
     if t is None:
         try:
-            dem, geom = elev.fetch_grid(lat, lon, size, 40)
+            dem, geom = elev.fetch_grid(lat, lon, size, 32)
         except elev.ElevationError as e:
             if fallback_pilot and twin.PILOT_TERRAIN.cell(lat, lon):
                 return twin.PILOT_TERRAIN
@@ -66,6 +66,47 @@ def terrain(area_lat: Optional[float] = None, area_lon: Optional[float] = None, 
                  "river_cells": int(T.river.sum()), "elev_min": round(float(T.dem.min()), 1), "elev_max": round(float(T.dem.max()), 1)}
     g["pilot"] = twin.PILOT
     g["shelters"] = _in_area(public_shelters(), T)
+    return g
+
+
+SCENARIO_RISE = {"Low": 2.0, "Moderate": 4.0, "High": 6.0, "Severe": 9.0}      # river rise (m) used for each flood-risk level
+
+
+def _hav(a, b, c, d):
+    import math
+    p = math.pi / 180
+    x = math.sin((c - a) * p / 2) ** 2 + math.cos(a * p) * math.cos(c * p) * math.sin((d - b) * p / 2) ** 2
+    return 12742 * math.asin(math.sqrt(x))
+
+
+@router.get("/api/twin/overview")
+def overview(area_lat: Optional[float] = None, area_lon: Optional[float] = None, name: Optional[str] = None, size_km: float = 20.0,
+             river_lat: Optional[float] = None, river_lon: Optional[float] = None):
+    """Everything the twin page needs in one call: terrain, the place's flood-risk level, the flood scenario chosen from that level
+    (no sliders), the flood extent, and the nearest shelters marked as safe or flooded."""
+    from app.routers.forecast import WeekIn, _resolve
+    from app.services.risk_model import level_for, run_model
+    T = get_terrain(area_lat, area_lon, size_km, river_lat, river_lon, name)
+    lat, lon = (area_lat, area_lon) if area_lat is not None and area_lon is not None else (twin.PILOT["lat"], twin.PILOT["lon"])
+    label = name or ("Sukkur" if T is twin.PILOT_TERRAIN else T.name)
+    city = _resolve(WeekIn(lat=lat, lon=lon, name=label))
+    p = run_model(city["f"], city.get("level", "Medium"))
+    lv = level_for(p)
+    rise = SCENARIO_RISE[lv["level"]]
+    sim = twin.simulate(rise, 0.4, T)
+    g = twin.grid_payload(sim, with_dem=True)
+    g["area"] = {"id": T.id, "name": label, "lat": T.lat, "lon": T.lon, "custom": T is not twin.PILOT_TERRAIN, "size_km": round(T.n * T.cell_m / 1000.0, 1),
+                 "river_cells": int(T.river.sum()), "elev_min": round(float(T.dem.min()), 1), "elev_max": round(float(T.dem.max()), 1)}
+    g["risk"] = {"probability": round(p, 4), "level": lv["level"], "color": lv["color"], "estimated_from": city.get("estimated_from"), "rise_m": rise}
+    rows = []
+    for s in public_shelters():
+        d = _hav(lat, lon, s["lat"], s["lon"])
+        if d <= 80:
+            i = twin.impact_at(sim, s["lat"], s["lon"])
+            rows.append({"id": s["id"], "name": s["name"], "lat": s["lat"], "lon": s["lon"], "distance_km": round(d, 1), "free": max(0, s["capacity"] - s["occupancy"]),
+                         "condition": s.get("condition"), "in_area": bool(i.get("in_model")), "floods": bool(i.get("floods")), "arrival_h": i.get("arrival_h")})
+    rows.sort(key=lambda x: x["distance_km"])
+    g["shelters"] = rows[:8]
     return g
 
 

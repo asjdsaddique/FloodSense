@@ -3,15 +3,17 @@ A 20 km x 20 km window is sampled on a 40 x 40 grid (1,600 points = 16 requests 
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import threading
+import time
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, Tuple
 
 import numpy as np
-
-from app.services.live_weather import get_json
 
 CACHE_DIR = Path(__file__).resolve().parents[2] / "data" / "dem_cache"
 SNAP = 0.05                                      # centres are snapped to 0.05 deg (~5 km) so nearby requests share one terrain
@@ -56,17 +58,47 @@ def fetch_grid(lat: float, lon: float, size_km: float = 20.0, n: int = 40) -> Tu
     chunks = [pts[i:i + 100] for i in range(0, len(pts), 100)]
 
     def one(ch):
+        """One request of up to 100 points. Retries on rate limits / hiccups; the error names the HTTP status so problems are easy to see."""
         url = ("https://api.open-meteo.com/v1/elevation?latitude=" + ",".join(f"{a:.5f}" for a, _ in ch) + "&longitude=" + ",".join(f"{b:.5f}" for _, b in ch))
-        d = get_json(url, timeout=12.0, ttl=30 * 86400.0)
-        e = d.get("elevation")
-        if not e or len(e) != len(ch):
-            raise ElevationError("unexpected elevation answer")
-        return e
+        last = "no answer"
+        for attempt in range(4):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "FloodSense/1.0 (student flood project)"})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    e = json.loads(r.read().decode()).get("elevation")
+                if e and len(e) == len(ch):
+                    return e
+                last = "unexpected answer"
+            except urllib.error.HTTPError as ex:
+                last = f"HTTP {ex.code}"
+                if ex.code not in (429, 500, 502, 503, 504):
+                    break
+            except Exception as ex:                                        # noqa: BLE001
+                last = type(ex).__name__
+            time.sleep(0.8 * (2 ** attempt))
+        raise ElevationError(last)
+
+    def topo(ch):
+        """Backup source (OpenTopoData SRTM 90 m), one request per second."""
+        loc = "|".join(f"{a:.5f},{b:.5f}" for a, b in ch)
+        req = urllib.request.Request("https://api.opentopodata.org/v1/srtm90m?locations=" + loc, headers={"User-Agent": "FloodSense/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            res = json.loads(r.read().decode())["results"]
+        if len(res) != len(ch):
+            raise ElevationError("unexpected answer")
+        return [x["elevation"] if x["elevation"] is not None else 0.0 for x in res]
+
     try:
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=3) as pool:
             parts = list(pool.map(one, chunks))
-    except Exception as e:                                                 # noqa: BLE001
-        raise ElevationError(f"Elevation data could not be fetched ({type(e).__name__}).") from e
+    except Exception as e1:                                                # noqa: BLE001
+        try:
+            parts = []
+            for ch in chunks:
+                parts.append(topo(ch))
+                time.sleep(1.1)
+        except Exception as e2:                                            # noqa: BLE001
+            raise ElevationError(f"Elevation data could not be fetched (Open-Meteo: {e1}; backup: {type(e2).__name__}).") from e2
     dem = np.array([v for p in parts for v in p], dtype=np.float32).reshape(n, n)
     if not np.isfinite(dem).all():
         dem = np.where(np.isfinite(dem), dem, np.nanmedian(dem))
