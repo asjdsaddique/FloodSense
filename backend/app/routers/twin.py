@@ -79,35 +79,78 @@ def _hav(a, b, c, d):
     return 12742 * math.asin(math.sqrt(x))
 
 
-@router.get("/api/twin/overview")
-def overview(area_lat: Optional[float] = None, area_lon: Optional[float] = None, name: Optional[str] = None, size_km: float = 20.0,
-             river_lat: Optional[float] = None, river_lon: Optional[float] = None):
-    """Everything the twin page needs in one call: terrain, the place's flood-risk level, the flood scenario chosen from that level
-    (no sliders), the flood extent, and the nearest shelters marked as safe or flooded."""
+def _place(area_lat, area_lon, name):
+    if area_lat is not None and area_lon is not None:
+        return area_lat, area_lon, (name or f"Area near {area_lat:.2f}, {area_lon:.2f}")
+    return twin.PILOT["lat"], twin.PILOT["lon"], (name or "Sukkur")
+
+
+def _risk(lat, lon, label):
+    """Flood-risk level of the place from the risk model (a searched place uses the factor scores of the nearest listed city)."""
     from app.routers.forecast import WeekIn, _resolve
     from app.services.risk_model import level_for, run_model
-    T = get_terrain(area_lat, area_lon, size_km, river_lat, river_lon, name)
-    lat, lon = (area_lat, area_lon) if area_lat is not None and area_lon is not None else (twin.PILOT["lat"], twin.PILOT["lon"])
-    label = name or ("Sukkur" if T is twin.PILOT_TERRAIN else T.name)
     city = _resolve(WeekIn(lat=lat, lon=lon, name=label))
     p = run_model(city["f"], city.get("level", "Medium"))
     lv = level_for(p)
-    rise = SCENARIO_RISE[lv["level"]]
-    sim = twin.simulate(rise, 0.4, T)
-    g = twin.grid_payload(sim, with_dem=True)
-    g["area"] = {"id": T.id, "name": label, "lat": T.lat, "lon": T.lon, "custom": T is not twin.PILOT_TERRAIN, "size_km": round(T.n * T.cell_m / 1000.0, 1),
-                 "river_cells": int(T.river.sum()), "elev_min": round(float(T.dem.min()), 1), "elev_max": round(float(T.dem.max()), 1)}
-    g["risk"] = {"probability": round(p, 4), "level": lv["level"], "color": lv["color"], "estimated_from": city.get("estimated_from"), "rise_m": rise}
+    return {"probability": round(p, 4), "level": lv["level"], "color": lv["color"], "estimated_from": city.get("estimated_from"), "rise_m": SCENARIO_RISE[lv["level"]]}
+
+
+def _shelter_rows(lat, lon, sim=None):
     rows = []
     for s in public_shelters():
         d = _hav(lat, lon, s["lat"], s["lon"])
-        if d <= 80:
-            i = twin.impact_at(sim, s["lat"], s["lon"])
-            rows.append({"id": s["id"], "name": s["name"], "lat": s["lat"], "lon": s["lon"], "distance_km": round(d, 1), "free": max(0, s["capacity"] - s["occupancy"]),
-                         "condition": s.get("condition"), "in_area": bool(i.get("in_model")), "floods": bool(i.get("floods")), "arrival_h": i.get("arrival_h")})
+        if d > 80:
+            continue
+        i = twin.impact_at(sim, s["lat"], s["lon"]) if sim is not None else {}
+        rows.append({"id": s["id"], "name": s["name"], "lat": s["lat"], "lon": s["lon"], "distance_km": round(d, 1), "free": max(0, s["capacity"] - s["occupancy"]),
+                     "condition": s.get("condition"), "checked": sim is not None, "in_area": bool(i.get("in_model")), "floods": bool(i.get("floods")), "arrival_h": i.get("arrival_h")})
     rows.sort(key=lambda x: x["distance_km"])
-    g["shelters"] = rows[:8]
+    return rows[:8]
+
+
+def _build(T, lat, lon, label, risk):
+    sim = twin.simulate(risk["rise_m"], 0.4, T)
+    g = twin.grid_payload(sim, with_dem=True)
+    g["area"] = {"id": T.id, "name": label, "lat": T.lat, "lon": T.lon, "custom": T is not twin.PILOT_TERRAIN, "size_km": round(T.n * T.cell_m / 1000.0, 1),
+                 "river_cells": int(T.river.sum()), "elev_min": round(float(T.dem.min()), 1), "elev_max": round(float(T.dem.max()), 1)}
+    g["risk"] = risk
+    g["shelters"] = _shelter_rows(lat, lon, sim)
     return g
+
+
+@router.get("/api/twin/overview")
+def overview(area_lat: Optional[float] = None, area_lon: Optional[float] = None, name: Optional[str] = None, size_km: float = 20.0,
+             river_lat: Optional[float] = None, river_lon: Optional[float] = None):
+    """Everything the twin page needs in one call (terrain, risk level, flood scenario chosen from the level, flood extent, nearest shelters)."""
+    lat, lon, label = _place(area_lat, area_lon, name)
+    T = get_terrain(area_lat, area_lon, size_km, river_lat, river_lon, label)
+    return _build(T, lat, lon, label, _risk(lat, lon, label))
+
+
+@router.get("/api/twin/stream")
+def stream(area_lat: Optional[float] = None, area_lon: Optional[float] = None, name: Optional[str] = None, size_km: float = 20.0,
+           river_lat: Optional[float] = None, river_lon: Optional[float] = None):
+    """Same answer as /overview, sent in stages (one JSON line each) so the page can show the risk level and shelters at once
+    while the slower terrain download and simulation finish."""
+    from fastapi.responses import StreamingResponse
+
+    def gen():
+        def ev(o):
+            return json.dumps(o, ensure_ascii=False) + "\n"
+        try:
+            lat, lon, label = _place(area_lat, area_lon, name)
+            yield ev({"type": "stage", "step": 1, "text": "Reading the flood risk of this place"})
+            risk = _risk(lat, lon, label)
+            yield ev({"type": "risk", "name": label, "lat": lat, "lon": lon, "risk": risk, "shelters": _shelter_rows(lat, lon)})
+            yield ev({"type": "stage", "step": 2, "text": "Reading the ground height (the first visit to a place takes a few seconds)"})
+            T = get_terrain(area_lat, area_lon, size_km, river_lat, river_lon, label)
+            yield ev({"type": "stage", "step": 3, "text": "Simulating the flood"})
+            yield ev({"type": "result", "data": _build(T, lat, lon, label, risk)})
+        except HTTPException as e:
+            yield ev({"type": "error", "message": str(e.detail)})
+        except Exception as e:                                                  # noqa: BLE001
+            yield ev({"type": "error", "message": f"{type(e).__name__}: {e}"})
+    return StreamingResponse(gen(), media_type="application/x-ndjson", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @router.get("/api/twin/simulate")
