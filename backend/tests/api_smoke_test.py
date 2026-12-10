@@ -1,4 +1,4 @@
-"""API smoke tests for the operations service (roles, approval gate, planner, shelters, Home-Watch, reports).
+"""API smoke tests for the operations service (roles, approval gate, shelters, Home-Watch, reports).
 Run a FRESH backend first:  OPS_DB_PATH=/tmp/ops_test.db uvicorn app.main:app --port 8000
 Then:  OPS_DB_PATH=/tmp/ops_test.db python tests/api_smoke_test.py   (exit code 1 if any check fails)
 """
@@ -53,13 +53,7 @@ try: c.execute("insert into deliveries(draft_id,channel,status,created_at) value
 except Exception as e: ok("DB trigger blocks raw insert", "APPROVAL_GATE" in str(e), e)
 finally: c.rollback(); c.close()
 s,r=call("POST","/api/metrics/selftest",{}, "u-farhan"); ok("selftest", s==200 and r["unapproved_blocked"]==12, r)
-# twin
-s,r=call("GET","/api/twin/simulate?rise=6&rate=0.4"); ok("simulate", s==200 and r["flooded_cells"]>1000, (r["flooded_km2"], r["seconds"]))
 hh={"size":5,"elderly":1,"disabled":0,"children":2,"vehicle":False,"livestock":0}
-s,r=call("POST","/api/plan",{"lat":27.7061,"lon":68.8602,"household":hh,"rise":6,"rate":0.4},"u-ayesha"); ok("plan", s==200 and r.get("ok"), (r.get("status"), r.get("shelter",{}).get("name"), r.get("timeline"), r.get("message")))
-if r.get("ok"): print(r["summary_en"]); print(r["summary_ur"]); print(len(r["route"]),"route pts", r["missing_facilities"], [a["name"] for a in r["alternatives"]])
-s,r2=call("POST","/api/plan",{"lat":27.6911,"lon":68.8805,"household":{**hh,"disabled":1,"vehicle":True,"livestock":3},"rise":8,"rate":1.0},"u-ayesha"); print("plan2",s,r2.get("status"),r2.get("shelter",{}).get("name"),r2.get("timeline"),r2.get("message"))
-s,r=call("POST","/api/plan",{"lat":30.0,"lon":70.0,"household":hh},None); ok("outside model handled", s==200 and not r["ok"], r.get("reason"))
 # shelters
 s,r=call("GET","/api/shelters",None,"u-farhan"); tok=r[0]["token"]; ok("shelters with tokens for officer", s==200 and tok, len(r))
 s,r=call("POST",f"/api/checkin/{tok}",{"people":3},"u-ayesha"); ok("checkin", s==200, r)
@@ -86,8 +80,22 @@ for m in r: print(m["id"],m["status"],m["measured"][:160])
 s,r=call("GET","/api/admin/summary",None,"u-asjid"); print(r)
 s,r=call("PATCH","/api/admin/users/u-sana",{"volunteer_verified":True},"u-farhan"); ok("officer verifies volunteer", s==200)
 s,r=call("PATCH","/api/admin/users/u-sana",{"role":"admin"},"u-farhan"); ok("officer cannot change roles", s==403)
-s,r=call("GET","/api/extent?rise=6"); ok("extent", s==200, (r["flooded_tiles"],r["total_tiles"]))
 
+# citizen photos (staff only)
+s,rs=call("GET","/api/reports",None,"u-farhan"); ok("staff list has reporter label and photo flag", s==200 and rs and rs[0].get("reporter_role") and rs[0].get("has_photo"), rs[0].get("reporter") if rs else None)
+rid=rs[0]["id"]
+s,r=call("GET","/api/reports",None,"u-ayesha"); ok("citizen list hides reporter identity", s==200 and all(x["reporter"]=="Citizen" and "reporter_email" not in x for x in r))
+def raw(path,user=None):
+    h={"X-User-Id":user} if user else {}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(B+path,headers=h)) as x: return x.status, x.read()
+    except urllib.error.HTTPError as e: return e.code, b""
+st,_=raw(f"/api/reports/{rid}/photo"); ok("photo needs sign-in", st==401, st)
+st,_=raw(f"/api/reports/{rid}/photo","u-ayesha"); ok("citizen cannot open photos", st==403, st)
+st,b=raw(f"/api/reports/{rid}/photo","u-farhan"); ok("officer can open the photo", st==200 and b[:2]==b"\xff\xd8", st)
+s,r=call("POST",f"/api/reports/{rid}/photo-check",{"p_flood":0.93,"verdict":"flood"},"u-ayesha"); ok("citizen cannot save a photo check", s==403, s)
+s,r=call("POST",f"/api/reports/{rid}/photo-check",{"p_flood":0.93,"verdict":"flood"},"u-farhan"); ok("officer saves a photo check", s==200, r)
+s,r=call("GET","/api/extent"); ok("extent map lists flooded photo points", s==200 and r["count"]>=1, r.get("count"))
 import sys
 print("\n%d failed" % len(FAILS), FAILS)
 sys.exit(1 if FAILS else 0)

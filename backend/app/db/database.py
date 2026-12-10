@@ -89,6 +89,8 @@ create table if not exists reports(
   id text primary key, user_id text not null, lat real not null, lon real not null, taken_at text not null, description text,
   image_hash text, image_name text, cnn_p_flood real, cnn_verdict text, score real, verdict text not null, evidence text,
   overridden_by text, created_at text not null);
+create table if not exists report_photos(
+  report_id text primary key, mime text not null, data blob not null, created_at text not null);
 create table if not exists evac_plans(
   id text primary key, user_id text not null, household text not null, plan text not null, created_at text not null);
 create table if not exists live_calls(id integer primary key autoincrement, ok integer not null, seconds real, what text, created_at text not null);
@@ -206,7 +208,7 @@ def _pg_sql(sql: str, has_args: bool) -> str:
 
 
 def _pg_ddl(sql: str) -> str:
-    sql = sql.replace("integer primary key autoincrement", "bigserial primary key")
+    sql = sql.replace("integer primary key autoincrement", "bigserial primary key").replace(" blob ", " bytea ")
     return re.sub(r"\breal\b", "double precision", sql)
 
 
@@ -384,7 +386,6 @@ DEMO_USERS = [
 
 
 def seed(force: bool = False) -> None:
-    from app.services import digital_twin as twin  # local import: needs numpy
     if os.environ.get("SEED_DEMO", "1") == "0" and not force:
         for k, v in DEFAULT_SETTINGS.items():      # production: no demo users or shelters, only default settings
             if one("select 1 x from settings where key=?", (k,)) is None:
@@ -399,7 +400,7 @@ def seed(force: bool = False) -> None:
     t = now()
     for u in DEMO_USERS:
         run("insert into users(id,name,email,role,city_id,lang,volunteer_verified,created_at) values(?,?,?,?,?,?,?,?)", (*u, t))
-    spots = twin.safe_high_ground(8)
+    spots = [(27.62268, 68.7775), (27.72216, 68.89925), (27.73798, 68.76228), (27.79451, 68.94999), (27.79451, 68.78257), (27.75833, 68.93984), (27.78772, 68.91701), (27.66337, 68.91701)]
     names = [("Govt Girls High School, Rohri Road", 400, 1, 1, 1, 0), ("Municipal Community Hall", 250, 0, 0, 1, 0),
              ("Sukkur Barrage Relief Camp", 600, 1, 1, 1, 1), ("District Sports Complex", 500, 1, 0, 1, 0),
              ("Al-Falah Madrasa Hall", 180, 0, 1, 0, 0), ("Agricultural Extension Centre", 300, 0, 0, 1, 1),

@@ -4,7 +4,7 @@ Folder map (backend/app):
   core/        settings, paths, .env loader, sign-in + role checks, hooks
   middleware/  CORS, gzip, security headers, cache headers
   routers/     the HTTP endpoints, one file per feature
-  services/    the real work: risk model, image model, live weather, digital twin, warning agent
+  services/    the real work: risk model, image model, live weather, warning agent
   db/          SQLite operations database and its Supabase backup
   domain/      fixed data: the 20 factors and the 14 pilot cities
 """
@@ -24,7 +24,7 @@ from app.db import backup as ops_backup
 from app.db import database as ops_db
 from app.middleware import register_middleware
 from app.routers import (accounts, admin, broadcast, conditions, forecast, history, image, live, metrics, predict, records, reports,
-                         session, shelter_requests, shelters, system, twin, warnings as warning_routes)
+                         session, shelter_requests, shelters, system, warnings as warning_routes)
 from app.services.image_model import classify_pil, image_summary
 from app.services.live_weather import live_logged
 from app.services.ranking import rank_all
@@ -42,7 +42,7 @@ hooks.update(rank_all=rank_all, predict=lambda vals, ml: run_model(vals, ml), li
 
 # Same order as before: model endpoints first, then operations and accounts.
 for r in (system, predict, history, live, records, image, forecast,
-          session, warning_routes, twin, conditions, shelter_requests, shelters, reports, metrics, admin, accounts, broadcast):
+          session, warning_routes, conditions, shelter_requests, shelters, reports, metrics, admin, accounts, broadcast):
     app.include_router(r.router)
 
 # ---- start-up

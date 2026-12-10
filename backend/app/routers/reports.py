@@ -9,14 +9,13 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field
 
 from app.core.auth import STAFF, get_actor, need
 from app.core.hooks import hooks
 from app.db import database as db
 from app.services.geo import haversine_m
-from app.services import digital_twin as twin
 
 router = APIRouter()
 
@@ -126,6 +125,11 @@ async def submit_report(file: UploadFile = File(...), lat: float = Form(...), lo
     f = {"cnn_p": cnn_p, "age_h": age_h, "in_coverage": in_cov, "duplicate": dup, "nearby": nearby, "risk_level": level}
     res = verify_core(f, float(db.get_setting("report_fresh_hours")), float(db.get_setting("report_stale_hours")))
     rid = "r-" + hashlib.sha1(f"{a['id']}{time.time()}".encode()).hexdigest()[:8]
+    small = img.copy()
+    small.thumbnail((1280, 1280))
+    buf = io.BytesIO()
+    small.save(buf, "JPEG", quality=80)
+    db.run("insert into report_photos(report_id,mime,data,created_at) values(?,?,?,?)", (rid, "image/jpeg", buf.getvalue(), db.now()))
     db.run("insert into reports(id,user_id,lat,lon,taken_at,description,image_hash,image_name,cnn_p_flood,cnn_verdict,score,verdict,evidence,created_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
            (rid, a["id"], lat, lon, t_taken.isoformat(), description[:300], h, file.filename, cnn_p, cnn_v, res["score"], res["verdict"], json.dumps(res, ensure_ascii=False), db.now()))
     db.log(a, f"report_{res['verdict']}", "report", rid, {"score": res["score"], "hard": res["hard_failures"]})
@@ -136,17 +140,47 @@ async def submit_report(file: UploadFile = File(...), lat: float = Form(...), lo
 @router.get("/api/reports")
 def list_reports(actor=Depends(get_actor)):
     staff = actor and actor["role"] in STAFF
-    rows = db.q("select r.id,r.lat,r.lon,r.taken_at,r.description,r.cnn_p_flood,r.score,r.verdict,r.evidence,r.overridden_by,r.created_at,r.user_id,u.name reporter "
+    rows = db.q("select r.id,r.lat,r.lon,r.taken_at,r.description,r.cnn_p_flood,r.cnn_verdict,r.score,r.verdict,r.evidence,r.overridden_by,r.created_at,r.user_id,"
+                "u.name reporter,u.role reporter_role,u.email reporter_email, (select count(*) from report_photos p where p.report_id=r.id) has_photo "
                 "from reports r join users u on u.id=r.user_id order by r.created_at desc limit 300")
     out = []
     for r in rows:
         if not staff and r["verdict"] == "rejected" and not (actor and r["user_id"] == actor["id"]):
             continue
         r["evidence"] = json.loads(r["evidence"] or "{}")
+        r["has_photo"] = bool(r["has_photo"])
         if not staff:
-            r["reporter"] = "Citizen"
+            for k in ("reporter_email", "user_id"):
+                r.pop(k, None)
+            r["reporter"], r["reporter_role"] = "Citizen", None
         out.append(r)
     return out
+
+
+@router.get("/api/reports/{rid}/photo")
+def report_photo(rid: str, actor=Depends(get_actor)):
+    """The photo a citizen sent. Only officers, analysts and admins can open it."""
+    need(actor, *STAFF)
+    row = db.one("select mime,data from report_photos where report_id=?", (rid,))
+    if not row:
+        raise HTTPException(404, "No photo stored for this report")
+    return Response(content=bytes(row["data"]), media_type=row["mime"], headers={"Cache-Control": "private, max-age=300"})
+
+
+class PhotoCheckIn(BaseModel):
+    p_flood: float = Field(..., ge=0, le=1)
+    verdict: str = Field(..., pattern="^(flood|non_flood|uncertain)$")
+
+
+@router.post("/api/reports/{rid}/photo-check")
+def save_photo_check(rid: str, body: PhotoCheckIn, actor=Depends(get_actor)):
+    """Staff run the flood image model (on the project laptop or in the cloud) and save the reading here."""
+    a = need(actor, *STAFF)
+    if not db.one("select 1 x from reports where id=?", (rid,)):
+        raise HTTPException(404, "Report not found")
+    db.run("update reports set cnn_p_flood=?, cnn_verdict=? where id=?", (body.p_flood, body.verdict, rid))
+    db.log(a, "report_photo_checked", "report", rid, {"p_flood": round(body.p_flood, 3), "verdict": body.verdict})
+    return {"id": rid, "p_flood": body.p_flood, "verdict": body.verdict}
 
 
 class OverrideIn(BaseModel):
@@ -223,36 +257,8 @@ def reports_eval():
 
 
 @router.get("/api/extent")
-def extent(rise: float = 6.0, rate: float = 0.4):
-    sim = twin.simulate(rise, rate)
-    over = {r["tile_id"]: r for r in db.q("select * from tile_overrides")}
-    ts = twin.tiles(sim)
-    for t in ts:
-        o = over.get(t["id"])
-        if o:
-            t.update(flooded=o["verdict"] == "flood", source="cnn-tile", cnn_p_flood=o["p_flood"], cnn_verdict=o["verdict"])
-    reps = [r for r in db.q("select id,lat,lon,verdict from reports where verdict='verified'")]
-    return {"bounds": twin.BOUNDS, "n": twin.N, "tile_cells": 8, "tiles": ts, "flooded_tiles": sum(t["flooded"] for t in ts), "total_tiles": len(ts),
-            "verified_reports": reps, "rise_m": rise, "dem_source": twin.DEM_SOURCE}
-
-
-@router.post("/api/extent/classify-tile")
-async def classify_tile(tile_id: str = Form(...), file: UploadFile = File(...), actor=Depends(get_actor)):
-    a = need(actor, *STAFF)
-    from PIL import Image
-    try:
-        img = Image.open(io.BytesIO(await file.read())).convert("RGB")
-    except Exception:
-        raise HTTPException(400, "That file is not a readable image")
-    if not hooks.get("classify"):
-        raise HTTPException(503, "Image model is not available")
-    res = hooks["classify"](img)
-    if not res:
-        raise HTTPException(503, "Image model is not available. Run: pip install torch torchvision open_clip_torch")
-    v = "flood" if res["verdict"] == "flood" else "no_flood"
-    db.run("insert into tile_overrides(tile_id,verdict,p_flood,by_user,created_at) values(?,?,?,?,?) on conflict(tile_id) do update set verdict=excluded.verdict,p_flood=excluded.p_flood,by_user=excluded.by_user,created_at=excluded.created_at",
-           (tile_id, v, res["probabilities"]["Flood"], a["name"], db.now()))
-    db.log(a, "tile_classified", "tile", tile_id, {"verdict": v})
-    return {"tile_id": tile_id, "verdict": v, "p_flood": res["probabilities"]["Flood"], "uncertain": res["verdict"] == "uncertain"}
-
-
+def extent():
+    """Where flooding has been seen: citizen photos that were verified, or that staff checked with the image model and found flooded."""
+    rows = db.q("select id,lat,lon,verdict,cnn_p_flood,cnn_verdict,created_at,description from reports "
+                "where verdict='verified' or cnn_p_flood >= 0.5 order by created_at desc limit 500")
+    return {"points": rows, "count": len(rows)}
