@@ -157,6 +157,17 @@ def list_reports(actor=Depends(get_actor)):
     return out
 
 
+@router.get("/api/reports/photos")
+def photo_reports(actor=Depends(get_actor)):
+    """Staff only: every report that has a stored photo, with who sent it, plus how many reports exist in total."""
+    need(actor, *STAFF)
+    rows = db.q("select r.id,r.lat,r.lon,r.description,r.cnn_p_flood,r.cnn_verdict,r.verdict,r.score,r.created_at,"
+                "u.name reporter,u.role reporter_role,u.email reporter_email from reports r join users u on u.id=r.user_id "
+                "where exists (select 1 from report_photos p where p.report_id=r.id) order by r.created_at desc limit 300")
+    total = db.one("select count(*) n from reports")["n"]
+    return {"photos": rows, "total_reports": total}
+
+
 @router.get("/api/reports/{rid}/photo")
 def report_photo(rid: str, actor=Depends(get_actor)):
     """The photo a citizen sent. Only officers, analysts and admins can open it."""
