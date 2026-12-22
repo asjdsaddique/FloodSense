@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import socket
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -20,6 +21,14 @@ from app.services.image_model import IMG
 
 router = APIRouter()
 
+REPLICA_ID = os.getenv("RAILWAY_REPLICA_ID") or socket.gethostname()   # which server copy answered (hostname off Railway)
+
+
+@router.get("/api/ping")
+async def ping():
+    """Does no work. async, so it never waits for a thread-pool slot behind slow requests."""
+    return {"ok": True, "replica": REPLICA_ID}
+
 
 @router.get("/api/config-check")
 def config_check(actor=Depends(get_actor)):
@@ -34,6 +43,7 @@ def health():
     torch_ok = importlib.util.find_spec("torch") is not None and (not CLIP_PKL.exists() or importlib.util.find_spec("open_clip") is not None)   # no import: instant
     return {
         "status": "ok",
+        "replica": REPLICA_ID,
         "config_errors": sum(1 for p in diag.problems() if p["level"] == "error"),
         "config_warnings": sum(1 for p in diag.problems() if p["level"] == "warn"),
         "risk_model": MODEL_SUMMARY.get("best_model"),
