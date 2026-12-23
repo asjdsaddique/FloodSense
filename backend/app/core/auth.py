@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import HTTPException, Request
 
+from crypto_fields import encrypt
 from app.db import database as db
 
 
@@ -50,9 +51,9 @@ def _supabase_user(token: str) -> Optional[Dict]:
         role = {"user": "citizen"}.get(p["role"], p["role"])
         if not db.one("select 1 x from users where id=?", (au["id"],)):
             db.run("insert into users(id,name,email,role,city_id,lang,created_at) values(?,?,?,?,?,?,?)",
-                   (au["id"], p.get("full_name") or au.get("email"), au.get("email"), role, p.get("preferred_city_id"), p.get("locale") or "en", db.now()))
+                   (au["id"], encrypt(p.get("full_name") or au.get("email")), au.get("email"), role, p.get("preferred_city_id"), p.get("locale") or "en", db.now()))
         else:
-            db.run("update users set role=?, name=coalesce(?,name) where id=?", (role, p.get("full_name"), au["id"]))
+            db.run("update users set role=?, name=coalesce(?,name) where id=?", (role, encrypt(p.get("full_name") or None), au["id"]))
         return db.one("select * from users where id=?", (au["id"],))
     except Exception:
         return None

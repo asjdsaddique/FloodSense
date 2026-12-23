@@ -15,6 +15,7 @@ from typing import Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from crypto_fields import encrypt
 from app.core.auth import STAFF, get_actor, need
 from app.db import database as db
 from app.routers import accounts
@@ -115,7 +116,7 @@ def create_request(body: ReqIn, request: Request, actor=Depends(get_actor)):
         raise HTTPException(409, "You already asked this shelter. Please wait for an answer.")
     rid = "r-" + secrets.token_hex(4)
     db.run("insert into shelter_requests(id,shelter_id,device_id,user_id,name,phone,email,people,needs,note,created_at) values(?,?,?,?,?,?,?,?,?,?,?)",
-           (rid, body.shelter_id, body.device_id, who, body.name.strip(), body.phone.strip(), (body.email or "").strip() or None, body.people, body.needs, body.note, db.now()))
+           (rid, body.shelter_id, body.device_id, who, encrypt(body.name.strip()), encrypt(body.phone.strip()), (body.email or "").strip() or None, body.people, encrypt(body.needs), encrypt(body.note), db.now()))
     db.log({"name": body.name.strip(), "role": "citizen"}, "shelter_request_created", "shelter_request", rid, {"shelter": s["name"], "people": body.people})
     return {"ok": True, "id": rid, "shelter": s["name"]}
 

@@ -23,6 +23,8 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+import crypto_fields
+from app.services import supa_auth
 from app.services import gazetteer
 from app.db import database as db
 from app.domain.cities import CITIES, FACTORS
@@ -73,6 +75,8 @@ def _session_out(u: Dict, request: Optional[Request] = None) -> Dict:
 
 @router.post("/api/auth/register")
 def register(body: RegisterIn, request: Request):
+    if supa_auth.enabled():
+        raise HTTPException(410, "Please create your account from the sign-up page (we verify your e-mail first).")
     _throttle("reg:" + _ip(request), limit=10)
     email = body.email.strip().lower()
     if not EMAIL_RE.match(email):
@@ -82,7 +86,7 @@ def register(body: RegisterIn, request: Request):
     uid = "u-" + secrets.token_hex(5)
     h, salt = db.hash_password(body.password)
     db.run("insert into users(id,name,email,role,city_id,lang,created_at,pw_hash,pw_salt) values(?,?,?,?,?,?,?,?,?)",
-           (uid, body.name.strip(), email, "citizen", body.city_id, body.lang, db.now(), h, salt))
+           (uid, crypto_fields.encrypt(body.name.strip()), email, "citizen", body.city_id, body.lang, db.now(), h, salt))
     db.log({"name": body.name.strip(), "role": "citizen"}, "account_created", "user", uid)
     return _session_out(db.one("select * from users where id=?", (uid,)), request)
 
@@ -92,12 +96,52 @@ def login(body: LoginIn, request: Request):
     email = body.email.strip().lower()
     _throttle(f"login:{email}:{_ip(request)}")
     u = db.one("select * from users where lower(email)=?", (email,))
-    if not u or not db.check_password(u, body.password):
+    if u and db.check_password(u, body.password):
+        # move this account to Supabase Auth. If that fails, keep the old hash so nobody is locked out.
+        if supa_auth.enabled() and not db.is_demo(u) and supa_auth.set_password(email, body.password):
+            _forget_hash(u["id"])
+    elif supa_auth.enabled() and EMAIL_RE.match(email) and supa_auth.password_ok(email, body.password):
+        if u:
+            _forget_hash(u["id"])
+        else:
+            u = _create_user(email, email.split("@")[0], "account_created")
+    else:
         raise HTTPException(401, "Wrong e-mail or password.")
     if not u["active"]:
         raise HTTPException(403, "This account has been disabled. Contact an administrator.")
     _attempts.pop(f"login:{email}:{_ip(request)}", None)
     return _session_out(u, request)
+
+
+def _forget_hash(uid: str) -> None:
+    db.run("update users set pw_hash=null, pw_salt=null where id=?", (uid,))
+
+
+def _create_user(email: str, name: str, event: str) -> Dict:
+    uid = "u-" + secrets.token_hex(5)
+    name = name[:60]
+    db.run("insert into users(id,name,email,role,lang,created_at) values(?,?,?,?,?,?)", (uid, crypto_fields.encrypt(name), email, "citizen", "en", db.now()))
+    db.log({"name": name, "role": "citizen"}, event, "user", uid)
+    return db.one("select * from users where id=?", (uid,))
+
+
+def _verify_password(u: Dict, password: str) -> bool:
+    return db.check_password(u, password) or (supa_auth.enabled() and supa_auth.password_ok(u["email"], password))
+
+
+def _store_password(u: Dict, password: str) -> None:
+    if supa_auth.enabled() and not db.is_demo(u):
+        if not supa_auth.set_password(u["email"], password):
+            raise HTTPException(502, "The password could not be saved. Please try again.")
+        _forget_hash(u["id"])
+    else:
+        h, salt = db.hash_password(password)
+        db.run("update users set pw_hash=?, pw_salt=? where id=?", (h, salt, u["id"]))
+
+
+@router.get("/api/auth/config")
+def auth_config():
+    return {"email_first": supa_auth.enabled()}
 
 
 class GoogleIn(BaseModel):
@@ -131,20 +175,19 @@ def google_login(body: GoogleIn, request: Request):
         meta.setdefault("avatar_url", idd.get("avatar_url") or idd.get("picture"))
     if not (meta.get("avatar_url") or meta.get("picture")):
         logging.getLogger("floodsense").info("google sign-in for %s: Google sent no profile picture", email.split("@")[-1])
-    if not email or not EMAIL_RE.match(email) or not (au.get("email_confirmed_at") or au.get("confirmed_at") or meta.get("email_verified")):
-        raise HTTPException(401, "Your Google account has no verified e-mail address.")
+    if not email or not EMAIL_RE.match(email) or not (au.get("email_confirmed_at") or au.get("confirmed_at")):
+        raise HTTPException(401, "This e-mail address is not verified.")
     u = db.one("select * from users where lower(email)=?", (email,))
     if not u:
-        uid = "u-" + secrets.token_hex(5)
-        name = (meta.get("full_name") or meta.get("name") or email.split("@")[0])[:60]
-        db.run("insert into users(id,name,email,role,lang,created_at) values(?,?,?,?,?,?)", (uid, name, email, "citizen", "en", db.now()))
-        if meta.get("avatar_url") or meta.get("picture"):
+        name = meta.get("full_name") or meta.get("name") or email.split("@")[0]
+        u = _create_user(email, name, "account_created_google" if (au.get("app_metadata") or {}).get("provider") == "google" else "account_created")
+        pic = meta.get("avatar_url") or meta.get("picture")
+        if pic:
             try:
-                db.run("update users set avatar=? where id=?", ((meta.get("avatar_url") or meta.get("picture"))[:300], uid))
+                db.run("update users set avatar=? where id=?", (pic[:300], u["id"]))
+                u = db.one("select * from users where id=?", (u["id"],))
             except Exception:
                 pass
-        db.log({"name": name, "role": "citizen"}, "account_created_google", "user", uid)
-        u = db.one("select * from users where id=?", (uid,))
     elif not u["active"]:
         raise HTTPException(403, "This account has been disabled. Contact an administrator.")
     else:
@@ -157,6 +200,18 @@ def google_login(body: GoogleIn, request: Request):
             except Exception:
                 pass
     return _session_out(u, request)
+
+
+@router.post("/api/auth/password-set")
+def password_set(body: GoogleIn, request: Request):
+    """Called after the website has set a new password in Supabase (sign-up or forgot password)."""
+    if not supa_auth.enabled():
+        raise HTTPException(404, "Not available")
+    out = google_login(body, request)                    # verifies the token and finds or creates the account
+    uid = out["user"]["id"]
+    _forget_hash(uid)                                    # the old password must stop working
+    db.run("delete from sessions where user_id=?", (uid,))
+    return _session_out(db.one("select * from users where id=?", (uid,)), request)
 
 
 @router.post("/api/auth/logout")
@@ -176,10 +231,9 @@ class PasswordIn(BaseModel):
 def change_password(body: PasswordIn, actor=Depends(get_actor)):
     a = need(actor)
     u = db.one("select * from users where id=?", (a["id"],))
-    if not db.check_password(u, body.current):
+    if not _verify_password(u, body.current):
         raise HTTPException(403, "Your current password is wrong.")
-    h, salt = db.hash_password(body.new)
-    db.run("update users set pw_hash=?, pw_salt=? where id=?", (h, salt, a["id"]))
+    _store_password(u, body.new)
     return {"ok": True}
 
 
@@ -200,6 +254,9 @@ def patch_profile(body: ProfileIn, actor=Depends(get_actor)):
     if av is not None and av != "" and not (re.fullmatch(r"#[0-9a-fA-F]{6}", av) or (av.startswith("https://") and len(av) <= 400)
                                            or (re.match(r"data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$", av) and len(av) <= 70000)):
         raise HTTPException(422, "Profile photo must be a JPG, PNG or WEBP under about 50 KB.")
+    for k in ("name", "phone", "area_note"):
+        if k in vals:
+            vals[k] = crypto_fields.encrypt(vals[k])
     if vals:
         db.run(f"update users set {', '.join(k + '=?' for k in vals)} where id=?", (*vals.values(), a["id"]))
     return row_user(db.one("select * from users where id=?", (a["id"],)))
@@ -214,13 +271,15 @@ class EmailIn(BaseModel):
 def change_email(body: EmailIn, actor=Depends(get_actor)):
     a = need(actor)
     u = db.one("select * from users where id=?", (a["id"],))
-    if not db.check_password(u, body.password):
+    if not _verify_password(u, body.password):
         raise HTTPException(403, "Your password is wrong.")
     email = body.email.strip().lower()
     if not EMAIL_RE.match(email):
         raise HTTPException(422, "Please enter a valid e-mail address.")
     if db.one("select 1 x from users where lower(email)=? and id<>?", (email, a["id"])):
         raise HTTPException(409, "That e-mail is already used by another account.")
+    if supa_auth.enabled() and not db.is_demo(u) and not u.get("pw_hash") and not supa_auth.change_email(u["email"], email):
+        raise HTTPException(502, "The e-mail could not be changed. Please try again.")
     db.run("update users set email=? where id=?", (email, a["id"]))
     return row_user(db.one("select * from users where id=?", (a["id"],)))
 
@@ -257,10 +316,12 @@ class DeleteIn(BaseModel):
 def delete_account(body: DeleteIn, actor=Depends(get_actor)):
     a = need(actor)
     u = db.one("select * from users where id=?", (a["id"],))
-    if not db.check_password(u, body.password):
+    if not _verify_password(u, body.password):
         raise HTTPException(403, "Your password is wrong.")
     if u["role"] == "admin" and db.one("select count(*) n from users where role='admin' and active=1")["n"] <= 1:
         raise HTTPException(409, "You are the only admin. Make another admin first.")
+    if supa_auth.enabled() and not db.is_demo(u) and not supa_auth.delete_user(u["email"]):
+        raise HTTPException(502, "The account could not be deleted. Please try again.")
     db.run("delete from sessions where user_id=?", (a["id"],))
     db.run("update custom_cities set active=0 where owner_id=?", (a["id"],))
     db.run("update users set active=0, email=?, name='Deleted user', phone=null, area_note=null, pw_hash=null, pw_salt=null where id=?", (f"deleted-{a['id']}@removed.invalid", a["id"]))
@@ -283,6 +344,8 @@ def demo_accounts():
     if os.environ.get("DEMO_LOGINS", "1") == "0":
         return {"accounts": [], "password": None}
     rows = db.q("select name,email,role from users where id like 'u-%' and pw_hash is not null and email like '%@example.com' order by case role when 'admin' then 1 when 'officer' then 2 when 'analyst' then 3 when 'volunteer' then 4 else 5 end, name")
+    order = ["admin", "officer", "analyst", "volunteer", "citizen"]
+    rows.sort(key=lambda r: (order.index(r["role"]) if r["role"] in order else 9, r["name"]))
     return {"accounts": rows, "password": db.DEMO_PASSWORD if rows else None}
 
 
@@ -387,6 +450,8 @@ def _make_city(body: CityIn, owner_id: Optional[str], by: Dict) -> Dict:
             if not 0 <= float(v) <= 10:
                 raise HTTPException(422, f"{k} must be between 0 and 10")
             factors[k] = float(v)
+    if body.name.strip().startswith(crypto_fields.PREFIX):
+        raise HTTPException(422, "Please choose another name.")
     dup = db.one("select id from custom_cities where active=1 and lower(name)=? and coalesce(owner_id,'')=?", (body.name.strip().lower(), owner_id or ""))
     if dup or any(c["name"].lower() == body.name.strip().lower() for c in CITIES):
         raise HTTPException(409, f"{body.name} is already in the list.")
@@ -636,7 +701,7 @@ def admin_create_user(body: AdminUserIn, actor=Depends(get_actor)):
         raise HTTPException(409, "An account with this e-mail already exists.")
     uid = "u-" + secrets.token_hex(5)
     h, salt = db.hash_password(body.password)
-    db.run("insert into users(id,name,email,role,lang,created_at,pw_hash,pw_salt) values(?,?,?,?,?,?,?,?)", (uid, body.name.strip(), email, body.role, "en", db.now(), h, salt))
+    db.run("insert into users(id,name,email,role,lang,created_at,pw_hash,pw_salt) values(?,?,?,?,?,?,?,?)", (uid, crypto_fields.encrypt(body.name.strip()), email, body.role, "en", db.now(), h, salt))
     db.log(a, "user_created", "user", uid, {"email": email, "role": body.role})
     return row_user(db.one("select * from users where id=?", (uid,)))
 
@@ -648,10 +713,10 @@ class ResetIn(BaseModel):
 @router.post("/api/admin/users/{uid}/password")
 def admin_reset_password(uid: str, body: ResetIn, actor=Depends(get_actor)):
     a = need(actor, "admin")
-    if not db.one("select 1 x from users where id=?", (uid,)):
+    u = db.one("select * from users where id=?", (uid,))
+    if not u:
         raise HTTPException(404, "User not found")
-    h, salt = db.hash_password(body.password)
-    db.run("update users set pw_hash=?, pw_salt=? where id=?", (h, salt, uid))
+    _store_password(u, body.password)
     db.run("delete from sessions where user_id=?", (uid,))       # signs the user out everywhere
     db.log(a, "password_reset", "user", uid)
     return {"ok": True}

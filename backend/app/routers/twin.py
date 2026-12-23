@@ -10,6 +10,7 @@ from typing import Dict, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from crypto_fields import encrypt
 from app.core.auth import get_actor, need
 from app.db import database as db
 from app.routers.shelters import public_shelters
@@ -204,7 +205,7 @@ def make_plan(body: PlanIn, actor=Depends(get_actor)):
     plan = twin.plan_evacuation(sim, body.lat, body.lon, body.household.model_dump(), shelters)
     if actor and body.save and plan.get("ok"):
         pid = "p-" + hashlib.sha1(f"{actor['id']}{time.time()}".encode()).hexdigest()[:8]
-        db.run("insert into evac_plans(id,user_id,household,plan,created_at) values(?,?,?,?,?)", (pid, actor["id"], json.dumps(body.household.model_dump()), json.dumps(plan, ensure_ascii=False), db.now()))
+        db.run("insert into evac_plans(id,user_id,household,plan,created_at) values(?,?,?,?,?)", (pid, actor["id"], encrypt(json.dumps(body.household.model_dump())), json.dumps(plan, ensure_ascii=False), db.now()))
         plan["id"] = pid
         db.log(actor, "plan_created", "evac_plan", pid, {"status": plan["status"], "shelter": plan["shelter"]["name"]})
     return plan

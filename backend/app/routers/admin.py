@@ -17,8 +17,10 @@ router = APIRouter()
 def admin_users(actor=Depends(get_actor)):
     need(actor, "admin", "officer")
     last = {r["user_id"]: r["t"] for r in db.q("select user_id, max(created_at) t from sessions group by user_id")}
-    return [row_user(u) | {"created_at": u["created_at"], "last_login": last.get(u["id"]), "login_via": "Password" if u.get("pw_hash") else "Google"}
+    out = [row_user(u) | {"created_at": u["created_at"], "last_login": last.get(u["id"]), "login_via": "Password" if u.get("pw_hash") else "Google"}
             for u in db.q("select * from users order by case role when 'admin' then 1 when 'officer' then 2 when 'analyst' then 3 when 'volunteer' then 4 else 5 end, name")]
+    order = ["admin", "officer", "analyst", "volunteer", "citizen"]
+    return sorted(out, key=lambda x: (order.index(x["role"]) if x["role"] in order else 9, x["name"].lower()))
 
 
 class UserPatch(BaseModel):

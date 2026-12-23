@@ -10,6 +10,7 @@ The approval gate is enforced INSIDE the database: a trigger aborts any insert i
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import secrets
@@ -20,6 +21,9 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
+
+import crypto_fields
+from app.services import supa_auth
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 IS_PG = DATABASE_URL.startswith(("postgres://", "postgresql://"))
@@ -150,6 +154,8 @@ def hash_password(password: str, salt: Optional[str] = None) -> tuple:
 def check_password(user: Dict, password: str) -> bool:
     if not user.get("pw_hash") or not user.get("pw_salt"):
         return False
+    if password == DEMO_PASSWORD and not is_demo(user):      # the demo password is public: only demo accounts may use it
+        return False
     h, _ = hash_password(password, user["pw_salt"])
     return hmac.compare_digest(h, user["pw_hash"])
 
@@ -174,9 +180,15 @@ def end_session(token: str) -> None:
     run("delete from sessions where token_hash=?", (_th(token),))
 
 
+def is_demo(user: Dict) -> bool:
+    return user.get("id") in {u[0] for u in DEMO_USERS}
+
+
 def ensure_demo_passwords() -> None:
     """Seeded demo accounts (ids u-...) get one shared demo password so you can sign in as each role."""
     for u in q("select id from users where id like 'u-%' and pw_hash is null"):
+        if not is_demo(u):                 # real accounts (Google, migrated) also have u- ids and no hash
+            continue
         h, salt = hash_password(DEMO_PASSWORD)
         run("update users set pw_hash=?, pw_salt=? where id=?", (h, salt, u["id"]))
 
@@ -187,12 +199,14 @@ def ensure_admin_from_env() -> None:
     if not email or len(pw) < 8:
         return
     h, salt = hash_password(pw)
-    u = one("select id from users where lower(email)=?", (email,))
-    if u:
+    u = one("select id, pw_hash from users where lower(email)=?", (email,))
+    if u and supa_auth.enabled() and not u["pw_hash"]:       # password now lives in Supabase: do not bring the old one back
+        run("update users set role='admin', active=1 where id=?", (u["id"],))
+    elif u:
         run("update users set role='admin', active=1, pw_hash=?, pw_salt=? where id=?", (h, salt, u["id"]))
     else:
         run("insert into users(id,name,email,role,lang,created_at,pw_hash,pw_salt) values(?,?,?,?,?,?,?,?)",
-            ("u-" + secrets.token_hex(4), os.environ.get("ADMIN_NAME", "Administrator"), email, "admin", "en", now(), h, salt))
+            ("u-" + secrets.token_hex(4), crypto_fields.encrypt(os.environ.get("ADMIN_NAME", "Administrator")), email, "admin", "en", now(), h, salt))
 
 
 def now() -> str:
@@ -317,9 +331,25 @@ def _execute(sql: str, args: Iterable, want_rows: bool, want_id: bool = False):
             raise
 
 
+# Columns (and aliases) that are filled from encrypted fields. Only these are decrypted when rows are read.
+_SECRET_COLS = ("name", "phone", "note", "area_note", "needs", "household", "owner", "owner_name", "volunteer", "reporter", "user_name")
+
+
+def _reveal(row: Dict[str, Any]) -> Dict[str, Any]:
+    for k in _SECRET_COLS:
+        v = row.get(k)
+        if isinstance(v, str) and v.startswith(crypto_fields.PREFIX):
+            try:
+                row[k] = crypto_fields.decrypt(v)
+            except Exception:                          # noqa: BLE001  wrong key or edited value: never show it as data
+                logging.getLogger("floodsense").error("could not decrypt column %s", k)
+                row[k] = ""
+    return row
+
+
 def q(sql: str, args: Iterable = ()) -> List[Dict[str, Any]]:
     with _lock:
-        return _execute(sql, args, True)
+        return [_reveal(r) for r in _execute(sql, args, True)]
 
 
 def one(sql: str, args: Iterable = ()) -> Optional[Dict[str, Any]]:
@@ -399,7 +429,7 @@ def seed(force: bool = False) -> None:
         return
     t = now()
     for u in DEMO_USERS:
-        run("insert into users(id,name,email,role,city_id,lang,volunteer_verified,created_at) values(?,?,?,?,?,?,?,?)", (*u, t))
+        run("insert into users(id,name,email,role,city_id,lang,volunteer_verified,created_at) values(?,?,?,?,?,?,?,?)", (u[0], crypto_fields.encrypt(u[1]), *u[2:], t))
     spots = [(27.62268, 68.7775), (27.72216, 68.89925), (27.73798, 68.76228), (27.79451, 68.94999), (27.79451, 68.78257), (27.75833, 68.93984), (27.78772, 68.91701), (27.66337, 68.91701)]
     names = [("Govt Girls High School, Rohri Road", 400, 1, 1, 1, 0), ("Municipal Community Hall", 250, 0, 0, 1, 0),
              ("Sukkur Barrage Relief Camp", 600, 1, 1, 1, 1), ("District Sports Complex", 500, 1, 0, 1, 0),

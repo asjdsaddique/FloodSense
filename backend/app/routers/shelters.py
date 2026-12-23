@@ -9,6 +9,7 @@ from typing import Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from crypto_fields import encrypt
 from app.core.auth import get_actor, need
 from app.db import database as db
 from app.services.geo import haversine_m
@@ -174,7 +175,7 @@ def shelter_condition(sid: str, body: ConditionIn, actor=Depends(get_actor)):
     if body.kind not in CONDITION_KINDS:
         raise HTTPException(422, f"kind must be one of {', '.join(CONDITION_KINDS)}")
     col, val = CONDITION_KINDS[body.kind]
-    db.run("insert into shelter_reports(shelter_id,user_id,kind,note,created_at) values(?,?,?,?,?)", (sid, a["id"], body.kind, body.note, db.now()))
+    db.run("insert into shelter_reports(shelter_id,user_id,kind,note,created_at) values(?,?,?,?,?)", (sid, a["id"], body.kind, encrypt(body.note), db.now()))
     db.run(f"update shelters set {col}=?, updated_at=? where id=?", (val, db.now(), sid))
     db.log(a, "shelter_condition_report", "shelter", sid, {"kind": body.kind})
     return {"ok": True}

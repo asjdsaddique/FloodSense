@@ -404,15 +404,17 @@ def device_list(kind: str = "all", city: Optional[str] = None, q: Optional[str] 
         where.append("(d.city_id is null or d.city_id='')")
     elif city:
         where.append("d.city_id=?"); args.append(city)
-    if q:
-        where.append("(upper(d.id) like ? or lower(coalesce(u.email,'')) like ? or lower(coalesce(u.name,'')) like ? or coalesce(d.ip,'') like ?)")
-        args += [f"{q.strip().upper()}%", f"%{q.strip().lower()}%", f"%{q.strip().lower()}%", f"{q.strip()}%"]
     sql = ("select d.*, u.name user_name, u.email user_email, "
            "(select count(*) from custom_cities c where c.owner_id=('g:'||d.id) and c.active=1) guest_places "
            "from devices d left join users u on u.id=d.user_id" + (" where " + " and ".join(where) if where else "") +
            " order by d.last_seen desc limit ?")
     out = []
-    for r in db.q(sql, (*args, limit)):
+    rows = db.q(sql, (*args, 100000 if q else limit))
+    if q:                                  # names are encrypted, so the search runs after decryption
+        t = q.strip().lower()
+        rows = [r for r in rows if r["id"].lower().startswith(t) or t in (r.get("user_email") or "").lower()
+                or t in (r.get("user_name") or "").lower() or (r.get("ip") or "").startswith(t)][:limit]
+    for r in rows:
         c = accounts.find_city(r["city_id"]) if r.get("city_id") else None
         out.append({"id": r["id"], "label": "G-" + r["id"][:6].upper(), "city_id": r.get("city_id"), "city": c["name"] if c else None,
                     "installed": bool(r["installed"]), "push_on": bool(r["push_on"]), "lang": r["lang"], "device": _device_kind(r.get("ua") or ""),

@@ -9,6 +9,7 @@ from typing import Dict, List, Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from app.services import history, hourly
 from app.services.conditions import describe
 from app.services.live_weather import live_logged
 from app.services.risk_model import level_for, run_model
@@ -95,7 +96,11 @@ def week(body: WeekIn):
     level = body.monsoon_level or city.get("level", "Medium")
     base = run_model(f0, level)
     lv = live_logged(city["lat"], city["lon"], city["name"])
-    today = datetime.now(timezone.utc).date().isoformat()
+    today = datetime.now(timezone(timedelta(hours=5))).date().isoformat()     # Pakistan time, not UTC
+    cur_wx, hw, ha = hourly.fetch(city["lat"], city["lon"])
+    ht, rain_h = hw.get("time") or [], hw.get("precipitation") or []
+    aqi_h = {t: v for t, v in zip(ha.get("time") or [], ha.get("us_aqi") or []) if v is not None}
+    memo: Dict = {}
     wx = {x["date"]: x for x in (lv.get("weather") or [])}
     rv_rows = [x for x in (lv.get("river") or []) if x.get("discharge") is not None]
     rv = {x["date"]: x["discharge"] for x in rv_rows}
@@ -117,7 +122,21 @@ def week(body: WeekIn):
                 why.append(f"river {ratio:.1f}x normal")
         p = run_model(vals, level)
         lvl = level_for(p)
-        days.append({"date": d, "weekday": _weekday(d), "rain_mm": rain, "rain_prob": w.get("rain_prob") if w else None, "temp_max": w.get("temp_max") if w else None, "temp_min": w.get("temp_min") if w else None,
+        hours = []
+        for i, t in enumerate(ht):
+            if t[:10] != d:
+                continue
+            # hourly estimate: the same model, fed with the rain of the 24 hours up to this hour
+            add = round(min(3.0, sum(x or 0 for x in rain_h[max(0, i - 23):i + 1]) / 20.0), 2)
+            if add not in memo.setdefault(d, {}):
+                hv = dict(vals)
+                hv["MonsoonIntensity"] = min(16.0, f0["MonsoonIntensity"] + add)
+                memo[d][add] = run_model(hv, level)
+            hp = memo[d][add]
+            hours.append({"time": t[11:16], "temp": hw["temperature_2m"][i], "rain_mm": rain_h[i], "rain_prob": hw["precipitation_probability"][i],
+                          "aqi": round(aqi_h[t]) if t in aqi_h else None, "probability": round(hp, 4), "color": level_for(hp)["color"]})
+        aqis = [h["aqi"] for h in hours if h["aqi"] is not None]
+        days.append({"hours": hours, "aqi": max(aqis) if aqis else None, "date": d, "weekday": _weekday(d), "rain_mm": rain, "rain_prob": w.get("rain_prob") if w else None, "temp_max": w.get("temp_max") if w else None, "temp_min": w.get("temp_min") if w else None,
                      "weather": describe(w.get("code")) if w and w.get("code") is not None else None, "river": round(rv[d], 1) if d in rv else None, "river_ratio": round(ratio, 2) if ratio is not None else None,
                      "probability": round(p, 4), "level": lvl["level"], "color": lvl["color"], "why": why})
     live_rain = any(x["rain_mm"] is not None for x in days)
@@ -134,8 +153,62 @@ def week(body: WeekIn):
     sources = ["risk model on the place's 20 factor scores"] + (["Open-Meteo rain forecast"] if live_rain else []) + (["Open-Meteo river-flow forecast"] if live_river else [])
     cur = lv.get("weather") or []
     now = next((x for x in cur if x["date"] == today), None)
-    return {"city": city["name"], "province": city.get("province", ""), "lat": city["lat"], "lon": city["lon"], "estimated_from": city.get("estimated_from"),
+    return {"now": {"temp": cur_wx.get("temperature_2m"), "feels_like": cur_wx.get("apparent_temperature"), "time": cur_wx.get("time")},
+            "city": city["name"], "province": city.get("province", ""), "lat": city["lat"], "lon": city["lon"], "estimated_from": city.get("estimated_from"),
             "factors": f0, "monsoon_level": level, "baseline": round(base, 4), "days": days, "peak": {"date": peak["date"], "weekday": peak["weekday"], "probability": peak["probability"], "level": peak["level"]},
             "headline": head, "high_days": len(high), "live": live_rain, "sources": sources,
             "source": " + ".join(sources) if live_rain else "baseline only: live rain and river data are not reachable right now",
             "today": {"temp_max": now.get("temp_max") if now else None, "rain_mm": now.get("rain_mm") if now else None, "rain_prob": now.get("rain_prob") if now else None}}
+
+
+@router.post("/api/year")
+def year(body: WeekIn):
+    """One row per calendar month from the last 12 months of real weather, air quality and river flow."""
+    city = _resolve(body)
+    today = datetime.now(timezone(timedelta(hours=5))).date()
+    data = history.fetch(city["lat"], city["lon"], today)
+    wx, air, river = data["weather"], data["air"], data["river"]
+    f0, level = dict(city["f"]), city.get("level", "Medium")
+    flows = {d: v for d, v in zip(river.get("time") or [], river.get("river_discharge") or []) if v is not None}
+    norm = median(flows.values()) if flows else None
+    months: Dict[str, Dict] = {}
+
+    def bucket(day: str) -> Dict:
+        return months.setdefault(day[:7], {"hi": [], "lo": [], "rain": [], "aqi": [], "risk": []})
+
+    memo: Dict = {}
+    for d, hi, lo, rain in zip(wx.get("time") or [], wx.get("temperature_2m_max") or [], wx.get("temperature_2m_min") or [], wx.get("precipitation_sum") or []):
+        b = bucket(d)
+        if hi is not None:
+            b["hi"].append(hi)
+        if lo is not None:
+            b["lo"].append(lo)
+        if rain is None:
+            continue
+        b["rain"].append(rain)
+        ratio = flows[d] / norm if (d in flows and norm) else 1.0
+        key = (round(min(3.0, rain / 20.0), 1), round(min(2.0, max(0.0, ratio - 1.0) * 2.5), 1))     # same rules as the week
+        if key not in memo:
+            vals = dict(f0)
+            vals["MonsoonIntensity"] = min(16.0, vals["MonsoonIntensity"] + key[0])
+            vals["RiverManagement"] = min(16.0, vals["RiverManagement"] + key[1])
+            memo[key] = run_model(vals, level)
+        b["risk"].append(memo[key])
+    for t, v in zip(air.get("time") or [], air.get("us_aqi") or []):
+        if v is not None:
+            bucket(t[:10])["aqi"].append(v)
+
+    out = []
+    y, m = history.start_of_window(today).year, history.start_of_window(today).month
+    for _ in range(12):
+        b = months.get(f"{y}-{m:02d}", {})
+        risk, aqi = b.get("risk") or [], b.get("aqi") or []
+        lvl = level_for(max(risk)) if risk else {}
+        out.append({"month": m, "year": y, "current": (y, m) == (today.year, today.month), "days": len(b.get("hi") or []),
+                    "tmax": max(b.get("hi") or [], default=None), "tmin": min(b.get("lo") or [], default=None),
+                    "rain_mm": round(sum(b["rain"]), 1) if b.get("rain") else None,
+                    "aqi_max": round(max(aqi)) if aqi else None, "aqi_min": round(min(aqi)) if aqi else None,
+                    "risk_max": round(max(risk), 4) if risk else None, "risk_min": round(min(risk), 4) if risk else None,
+                    "level": lvl.get("level"), "color": lvl.get("color")})
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return {"city": city["name"], "months": sorted(out, key=lambda r: r["month"])}
