@@ -463,6 +463,20 @@ def _make_city(body: CityIn, owner_id: Optional[str], by: Dict) -> Dict:
     return find_city(cid)  # type: ignore[return-value]
 
 
+def _listed_city(body: CityIn, owner_id: str) -> Optional[Dict]:
+    """A searched place that is already listed (built-in, shared or your own) is selected, not rejected.
+    The same name far away is a different town: it gets its province added so both can exist."""
+    name = body.name.strip().lower()
+    same = [c for c in all_cities(owner_id) if c["name"].lower() == name]
+    for c in same:
+        if _haversine_km(body.lat, body.lon, c["lat"], c["lon"]) <= 60:
+            return c
+    if same:
+        body.name = f"{body.name.strip()} ({(body.province or '').strip() or f'{body.lat:.1f}, {body.lon:.1f}'})"[:60]
+        return next((c for c in all_cities(owner_id) if c["name"].lower() == body.name.lower()), None)
+    return None
+
+
 DEVICE_RE = re.compile(r"^[A-Za-z0-9_-]{12,64}$")
 
 
@@ -483,6 +497,9 @@ def guest_save_place(body: GuestCityIn, request: Request):
     """A guest searches a town and saves it on this device. When the guest signs in later the places move to the account."""
     _throttle("gcity:" + _ip(request), limit=20, window=3600)
     owner = "g:" + body.device_id
+    listed = _listed_city(body, owner)
+    if listed:
+        return {"city": public_city(listed)}
     n = db.one("select count(*) n from custom_cities where owner_id=? and active=1", (owner,))["n"]
     existing = db.one("select id from custom_cities where owner_id=? and active=1 and abs(lat-?)<0.03 and abs(lon-?)<0.03", (owner, body.lat, body.lon))
     if not existing and n >= 3:
@@ -511,11 +528,12 @@ def guest_remove_place(cid: str, device_id: str):
 def save_my_place(body: CityIn, actor=Depends(get_actor)):
     """A signed-in user saves a searched place. It becomes their home city, is restored every time they open the app and is private to them."""
     a = need(actor)
-    n = db.one("select count(*) n from custom_cities where owner_id=? and active=1", (a["id"],))["n"]
-    if n >= 20:
-        raise HTTPException(409, "You can save up to 20 places. Remove one first.")
-    existing = db.one("select id from custom_cities where owner_id=? and active=1 and abs(lat-?)<0.03 and abs(lon-?)<0.03", (a["id"], body.lat, body.lon))
-    c = find_city(existing["id"]) if existing else _make_city(body, a["id"], a)
+    c = _listed_city(body, a["id"])
+    if not c:
+        existing = db.one("select id from custom_cities where owner_id=? and active=1 and abs(lat-?)<0.03 and abs(lon-?)<0.03", (a["id"], body.lat, body.lon))
+        if not existing and db.one("select count(*) n from custom_cities where owner_id=? and active=1", (a["id"],))["n"] >= 20:
+            raise HTTPException(409, "You can save up to 20 places. Remove one first.")
+        c = find_city(existing["id"]) if existing else _make_city(body, a["id"], a)
     db.run("update users set city_id=? where id=?", (c["id"], a["id"]))
     return {"city": public_city(c), "user": row_user(db.one("select * from users where id=?", (a["id"],)))}
 

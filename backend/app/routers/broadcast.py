@@ -150,10 +150,16 @@ class BroadcastIn(BaseModel):
 def _city_name(cid: Optional[str]) -> str:
     if not cid:
         return "All cities"
-    for c in accounts.all_cities():
-        if c["id"] == cid:
-            return c["name"]
-    return cid
+    c = accounts.find_city(cid)          # also finds a person's own saved place
+    return c["name"] if c else cid
+
+
+def _named(rows):
+    """Older alerts stored the raw id as the name: show the real name."""
+    for r in rows:
+        if r["city_id"] and r["city_name"] == r["city_id"]:
+            r["city_name"] = _city_name(r["city_id"])
+    return rows
 
 
 def _clean(v: str) -> str:
@@ -347,7 +353,7 @@ def active(city: Optional[str] = None):
     now = datetime.now(timezone.utc).isoformat()
     rows = db.q("select id,city_id,city_name,severity,title,body,sound,created_at from broadcasts where cleared=0 and expires_at>? and (city_id is null or city_id=?) "
                 "order by created_at desc limit 5", (now, city or "-"))
-    return rows
+    return _named(rows)
 
 
 @router.get("/api/broadcast/feed")
@@ -356,8 +362,8 @@ def feed(city: Optional[str] = None, limit: int = 30):
     from datetime import timedelta
     since = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
     limit = max(1, min(int(limit), 60))
-    return db.q("select id,city_id,city_name,severity,title,body,sound,created_at from broadcasts where cleared=0 and created_at>? and (city_id is null or city_id=?) "
-                "order by created_at desc limit ?", (since, city or "-", limit))
+    return _named(db.q("select id,city_id,city_name,severity,title,body,sound,created_at from broadcasts where cleared=0 and created_at>? and (city_id is null or city_id=?) "
+                       "order by created_at desc limit ?", (since, city or "-", limit)))
 
 
 class AckIn(BaseModel):
